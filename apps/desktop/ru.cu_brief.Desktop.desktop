@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CU Brief
+Comment=University deadlines, calendar and source connections
+Exec=cu-brief-desktop
+Icon=ru.cu_brief.Desktop
+Categories=Education;Office;Calendar;
+StartupWMClass=ru.cu_brief.Desktop
+Terminal=false

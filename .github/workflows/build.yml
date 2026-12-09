@@ -1,0 +1,78 @@
+name: Release checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+          - os: windows-2025
+            target: windows-x86_64
+          - os: macos-15
+            target: macos-arm64
+          - os: macos-15-intel
+            target: macos-x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      CU_BRIEF_HOME: ${{ github.workspace }}/.sample-archive
+      PYTHONUTF8: '1'
+      CU_LIBRARY_RESERVE_MIB: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --python 3.13 --managed-python
+      - run: uv run --frozen python -m unittest discover -s tests
+      - run: rustup update stable --no-self-update
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop/target
+          key: cu-v1-${{ matrix.target }}-${{ hashFiles('apps/desktop/Cargo.lock') }}
+      - run: cargo +stable test --locked --release --manifest-path apps/desktop/Cargo.toml
+      - run: cargo +stable build --release --locked --manifest-path apps/desktop/Cargo.toml
+      - run: uv run --frozen cu-brief status
+      - name: Native smoke test and bundle
+        run: |
+          uv run --frozen python -c "import os,subprocess; subprocess.run(['apps/desktop/target/release/cu-brief-desktop'+('.exe' if os.name=='nt' else ''),'--check'],check=True)"
+          uv run --frozen python packaging/bundle.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+  distros:
+    needs: native
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:bookworm', 'ubuntu:24.04', 'fedora:latest', 'archlinux:base']
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+      - name: Boot the released reader and native dashboard against an empty archive
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          tar xzf cu-brief-linux-x86_64.tar.gz
+          docker run --rm -v "$PWD/cu-brief-linux-x86_64:/app" -w /app -e CU_BRIEF_HOME=/tmp/cu-brief "$IMAGE" bash -ec '
+            if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -y --no-install-recommends curl ca-certificates libgcc-s1
+            elif command -v dnf >/dev/null; then dnf -y install curl-minimal ca-certificates libgcc
+            else pacman -Sy --noconfirm --needed curl ca-certificates gcc-libs; fi
+            curl -fsSL https://astral.sh/uv/install.sh -o /tmp/install-uv
+            sh /tmp/install-uv
+            export PATH="$HOME/.local/bin:$PATH"
+            uv sync --frozen --python 3.13 --managed-python
+            .venv/bin/cu-brief status
+            ./cu-brief --check'

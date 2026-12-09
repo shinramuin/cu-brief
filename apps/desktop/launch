@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+desktop_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$desktop_dir"
+if [[ -e /etc/NIXOS ]]; then
+    lib_path=$(nix-instantiate --eval --strict -E 'with import <nixpkgs> {}; lib.makeLibraryPath [ vulkan-loader wayland libxkbcommon libX11 libXcursor libXi libXrandr libxcb ]')
+    lib_path=$(printf '%s' "$lib_path" | tr -d '"')
+    export LD_LIBRARY_PATH="$lib_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+export CU_BRIEF_CLI="${CU_BRIEF_CLI:-$desktop_dir/../../.venv/bin/cu-brief}"
+export CU_BRIEF_DESKTOP="$desktop_dir/target/release/cu-brief-desktop"
+if [[ ! -x target/release/cu-brief-desktop ]]; then
+    cargo build --release --locked
+fi
+exec target/release/cu-brief-desktop "$@"

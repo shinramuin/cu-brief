@@ -1,0 +1,457 @@
+"""Convert downloaded files to searchable text and record incomplete extraction."""
+
+import io
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+from bs4 import BeautifulSoup
+from defusedxml import ElementTree as ET
+from pypdf import PdfReader
+
+from .common import Problem, clean, reason
+from .sync_modes import known, reuse_extraction
+from .library import original_path, save_original
+
+TEXT = set(
+    "txt md csv tsv json jsonl xml yaml yml rst tex py js ts css sql c cpp h java kt go rs ipynb log ics srt vtt rtf".split()
+)
+AUDIO = set("mp3 mp4 m4a mov mkv webm ogg oga opus wav aac flac avi mpeg".split())
+IMAGE = set("png jpg jpeg webp tif tiff bmp gif".split())
+VIDEO = {"mp4", "mov", "mkv", "webm", "avi", "mpeg"}
+VISUAL_GAP = "\nVisual track not indexed."
+
+
+def deferred_media(name, mime, profile):
+    ext = Path(name).suffix.lower().lstrip(".")
+    mime = mime.lower()
+    if profile in (None, "all") or ext == "svg" or mime.startswith("image/svg+xml"):
+        return ""
+    if profile != "all" and (ext in AUDIO or mime.startswith(("audio/", "video/"))):
+        return "Speech transcription deferred."
+    if profile == "text" and (ext in IMAGE or mime.startswith("image/")):
+        return "Image OCR deferred."
+    return ""
+
+
+def is_video(ext, mime):
+    return mime.lower().startswith("video/") or ext in VIDEO
+
+
+def max_bytes():
+    return int(os.environ.get("CU_FILE_MIB", "128")) * 1024 * 1024
+
+
+def read_response(response):
+    with response:
+        chunks = bytearray()
+        for part in response.iter_content(65536):
+            if len(chunks) + len(part) > max_bytes():
+                raise Problem("File exceeds CU_FILE_MIB")
+            chunks.extend(part)
+        return bytes(chunks)
+
+
+def execute(cmd, data=None, timeout=180):
+    run = subprocess.run(
+        cmd,
+        input=data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+    )
+    if run.returncode:
+        raise Problem(f"{Path(cmd[0]).name} could not decode this file")
+    return run.stdout.decode("utf-8", errors="replace").strip()
+
+
+def ocr(data):
+    if not shutil.which("tesseract"):
+        raise Problem("Image OCR needs Tesseract and language data")
+    return execute(
+        ["tesseract", "stdin", "stdout", "-l", os.getenv("CU_OCR_LANG", "rus+eng")],
+        data,
+    )
+
+
+def transcribe(data, ext):
+    model = os.getenv("CU_WHISPER_MODEL")
+    if not model:
+        packaged = (
+            Path(__file__).resolve().parents[1]
+            / ".file-readers/share/cu-brief/whisper-base.bin"
+        )
+        if packaged.is_file():
+            model = str(packaged)
+    if not model or not shutil.which("whisper-cli") or not shutil.which("ffmpeg"):
+        raise Problem("Transcription needs ffmpeg, whisper-cli and CU_WHISPER_MODEL")
+    with tempfile.TemporaryDirectory() as folder:
+        src, wav, out = (
+            Path(folder) / f"media.{ext}",
+            Path(folder) / "audio.wav",
+            Path(folder) / "out",
+        )
+        src.write_bytes(data)
+        execute(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                str(src),
+                "-vn",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(wav),
+            ]
+        )
+        execute(
+            [
+                "whisper-cli",
+                "-m",
+                model,
+                "-f",
+                str(wav),
+                "-l",
+                "auto",
+                "-otxt",
+                "-of",
+                str(out),
+            ],
+            timeout=7200,
+        )
+        return out.with_suffix(".txt").read_text()
+
+
+def local_name(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def xml_blocks(data):
+    root = ET.fromstring(data)
+    blocks = []
+    for el in root.iter():
+        if local_name(el.tag) in {"p", "row", "h"}:
+            text = "".join(el.itertext()).strip()
+            if text:
+                blocks.append(text)
+    return "\n".join(blocks) or " ".join(root.itertext()).strip()
+
+
+def office(z, ext):
+    names = z.namelist()
+    if ext == "xlsx":
+        strings = []
+        if "xl/sharedStrings.xml" in names:
+            strings = [
+                "".join(el.itertext())
+                for el in ET.fromstring(z.read("xl/sharedStrings.xml"))
+            ]
+        output = []
+        for path in names:
+            if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", path):
+                output.append(path)
+                for cell in ET.fromstring(z.read(path)).iter():
+                    if local_name(cell.tag) == "c":
+                        value = "".join(cell.itertext())
+                        if cell.get("t") == "s" and value.isdigit():
+                            value = strings[int(value)]
+                        output.append(f"{cell.get('r', '')} {value}")
+        return "\n".join(output)
+    if ext in {"odt", "ods", "odp"}:
+        paths = ["content.xml"]
+    elif ext == "docx":
+        paths = [
+            p
+            for p in names
+            if re.fullmatch(
+                r"word/(document|header\d+|footer\d+|footnotes|endnotes|comments)\.xml",
+                p,
+            )
+        ]
+    else:
+        paths = [
+            p
+            for p in names
+            if re.fullmatch(r"ppt/(slides/slide|notesSlides/notesSlide)\d+\.xml", p)
+        ]
+    return "\n".join(xml_blocks(z.read(path)) for path in paths)
+
+
+def extract(name, data, mime="", depth=0, *, profile=None):
+    ext = Path(name).suffix.lower().lstrip(".")
+    mode = mime.split(";")[0].lower()
+    if not ext:
+        ext = (mimetypes.guess_extension(mode) or "").lstrip(".")
+    deferred = deferred_media(name, mime, profile)
+    if deferred:
+        return deferred, "deferred"
+    if ext == "svg" or mode == "image/svg+xml":
+        root = ET.fromstring(data)
+        text = "\n".join(
+            "".join(element.itertext()).strip()
+            for element in root.iter()
+            if local_name(element.tag) in {"text", "title", "desc"}
+        ).strip()
+        if text:
+            return text, "text"
+        if profile == "text":
+            return "Image OCR deferred.", "deferred"
+        return ocr(data), "text"
+    if ext == "pdf" or data.startswith(b"%PDF"):
+        pages, missing = [], []
+        for i, page in enumerate(PdfReader(io.BytesIO(data)).pages, 1):
+            content = (page.extract_text() or "").strip()
+            if not content:
+                if (
+                    profile != "text"
+                    and shutil.which("pdftoppm")
+                    and shutil.which("tesseract")
+                ):
+                    with tempfile.TemporaryDirectory() as folder:
+                        prefix = str(Path(folder) / "page")
+                        execute(
+                            [
+                                "pdftoppm",
+                                "-f",
+                                str(i),
+                                "-l",
+                                str(i),
+                                "-r",
+                                "150",
+                                "-singlefile",
+                                "-png",
+                                "-",
+                                prefix,
+                            ],
+                            data,
+                        )
+                        content = ocr(Path(prefix + ".png").read_bytes())
+                if not content:
+                    missing.append(str(i))
+            pages.append(content)
+        return "\n".join(pages) + (
+            "\nPages with no readable text: " + ", ".join(missing) if missing else ""
+        ), ("deferred" if profile == "text" else "partial") if missing else "text"
+    if ext in {"docx", "pptx", "xlsx", "odt", "ods", "odp", "zip"}:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if sum(item.file_size for item in z.infolist()) > max_bytes() or depth > 2:
+                raise Problem("Archive exceeds extraction limit")
+
+            def member_text(member):
+                skipped = deferred_media(member.filename, "", profile)
+                if skipped:
+                    return skipped, "deferred"
+                try:
+                    return extract(
+                        member.filename,
+                        z.read(member),
+                        depth=depth + 1,
+                        profile=profile,
+                    )
+                except Exception as exc:
+                    return reason(exc), "partial"
+
+            if ext != "zip":
+                text = office(z, ext)
+                result = "text"
+                for member in z.infolist():
+                    if member.is_dir() or not re.search(
+                        r"/media/|/embeddings/|^Pictures/", member.filename
+                    ):
+                        continue
+                    body, status = member_text(member)
+                    text += "\n" + member.filename + "\n" + body
+                    if status != "text" and result != "deferred":
+                        result = status
+                return text, result
+            parts, result = [], "text"
+            for item in z.infolist():
+                if item.is_dir():
+                    continue
+                body, status = member_text(item)
+                parts.append(item.filename + "\n" + body)
+                if status != "text" and result != "deferred":
+                    result = status
+            return "\n".join(parts), result
+    if ext in {"html", "htm"} or mode == "text/html":
+        return BeautifulSoup(data, "html.parser").get_text("\n", strip=True), "text"
+    if ext in TEXT or mode.startswith("text/"):
+        for encoding in (
+            "utf-8-sig",
+            "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "cp1251",
+        ):
+            try:
+                return data.decode(encoding), "text"
+            except UnicodeError:
+                continue
+        raise Problem("Unknown text encoding")
+    if ext in IMAGE or mode.startswith("image/"):
+        return ocr(data), "text"
+    if ext in AUDIO or mode.startswith(("audio/", "video/")):
+        body = transcribe(data, ext)
+        return (body + VISUAL_GAP, "partial") if is_video(ext, mode) else (body, "text")
+    if profile and data and not re.search(rb"[\x00-\x08\x0e-\x1f\x7f]", data):
+        try:
+            return data.decode("utf-8-sig"), "text"
+        except UnicodeDecodeError:
+            pass
+    raise Problem("No text decoder for this file type")
+
+
+def extraction_bytes(path):
+    if path.stat().st_size > max_bytes():
+        raise Problem("Original saved; text extraction exceeds CU_FILE_MIB")
+    return path.read_bytes()
+
+
+def saved_video_transcript(scan, scope, key, version):
+    row = scan.db.execute(
+        """SELECT body FROM records WHERE source=? AND scope=? AND key=? AND version=?
+           AND kind='attachment' AND coverage='partial'""",
+        (scan.source, str(scope), str(key), str(version)),
+    ).fetchone()
+    if row and row[0].endswith(VISUAL_GAP) and row[0][: -len(VISUAL_GAP)].strip():
+        return row[0]
+    return None
+
+
+def attachment(
+    scan, scope, key, version, name, url, loader, *, channel="", parent="", mime=""
+):
+    content = getattr(scan, "content", None)
+    if known(scan, scope, key):
+        return
+    cached = scan.cached(scope, key, version)
+    if not cached and content and not getattr(scan, "new_only", False):
+        prior = scan.db.execute(
+            "SELECT coverage,state FROM records WHERE source=? AND scope=? AND key=? AND version=?",
+            (scan.source, scope, key, str(version)),
+        ).fetchone()
+        if prior and reuse_extraction(*prior, content, legacy_native=True):
+            scan.db.execute(
+                "UPDATE records SET seen=? WHERE source=? AND scope=? AND key=? AND version=?",
+                (scan.tag, scan.source, scope, key, str(version)),
+            )
+            cached = True
+    path = original_path(scan.archive, scan.source, scope, key, version)
+    if cached and path:
+        return
+    transcript = None
+    try:
+        if version and is_video(Path(name).suffix.lower().lstrip("."), mime):
+            transcript = saved_video_transcript(scan, scope, key, version)
+        if not path:
+            path = save_original(
+                scan.archive,
+                scan.source,
+                scope,
+                key,
+                version,
+                name,
+                loader(),
+                channel=channel,
+            )
+        if cached:
+            return
+        if transcript is None:
+            profile = content or "all"
+            skipped = deferred_media(name, mime, profile)
+            if skipped:
+                body, status = skipped, "deferred"
+            else:
+                body, status = extract(
+                    name, extraction_bytes(path), mime, profile=content
+                )
+            if not body.strip():
+                raise Problem("File contained no extractable text")
+    except Exception as exc:
+        if cached or transcript is not None:
+            scan.issue(scope, reason(exc))
+        if cached:
+            return
+        body, status = reason(exc), "unparsed"
+    if transcript is not None:
+        body, status = transcript, "partial"
+    scan.put(
+        scope,
+        key,
+        "attachment",
+        name,
+        body,
+        url,
+        channel=channel,
+        parent=parent,
+        coverage=status,
+        version=version,
+        state=extraction_state(content, mime),
+    )
+
+
+def extraction_state(content, mime):
+    if not content:
+        return ""
+    # Keep the decoder hint for saved originals with names such as "inline-3".
+    mime = mime.partition(";")[0].strip().lower()
+    suffix = ":" + mime if re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mime) else ""
+    return "parse:" + content + suffix
+
+
+def parse_deferred(archive, source, profile, on_record):
+    """Upgrade intentionally deferred originals locally, without changing history cursors."""
+    ids = archive.db.execute(
+        """SELECT id FROM records WHERE source=? AND coverage NOT IN ('text','directory')
+           AND coverage='deferred' ORDER BY id""",
+        (source,),
+    ).fetchall()
+    complete = True
+    for (rid,) in ids:
+        row = archive.db.execute(
+            "SELECT scope,key,title,version,state FROM records WHERE id=? AND coverage='deferred'",
+            (rid,),
+        ).fetchone()
+        if not row or reuse_extraction("deferred", row["state"], profile):
+            continue
+        mime = row["state"].split(":", 2)[-1] if row["state"].count(":") == 2 else ""
+        if deferred_media(row["title"], mime, profile):
+            continue
+        try:
+            path = original_path(
+                archive, source, row["scope"], row["key"], row["version"]
+            )
+            if path is None:
+                complete = False
+                continue
+            body, status = extract(
+                row["title"], extraction_bytes(path), mime, profile=profile
+            )
+            if not body.strip():
+                complete = False
+                continue
+            archive.db.execute(
+                """UPDATE records SET body=?,coverage=?,state=? WHERE id=? AND version=?
+                   AND state=? AND coverage='deferred'""",
+                (
+                    clean(body),
+                    status,
+                    extraction_state(profile, mime),
+                    rid,
+                    row["version"],
+                    row["state"],
+                ),
+            )
+        except Exception:
+            complete = False
+        finally:
+            on_record()
+    return complete

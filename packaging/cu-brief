@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+if ! command -v uv >/dev/null; then
+    export PATH="$HOME/.local/bin:$PATH"
+fi
+if ! command -v uv >/dev/null; then
+    echo "Install uv, then reopen CU Brief. See README.md." >&2
+    exit 1
+fi
+uv sync --frozen --python 3.13
+export CU_BRIEF_CLI="$PWD/.venv/bin/cu-brief"
+export CU_BRIEF_DESKTOP="$PWD/cu-brief-desktop"
+exec "$CU_BRIEF_DESKTOP" "$@"

@@ -1,0 +1,38 @@
+# Local secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Dependencies and generated output
+node_modules/
+.pnpm-store/
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+build/
+.next/
+.nuxt/
+coverage/
+playwright-report/
+test-results/
+*.log
+
+# Local tools and OS files
+.direnv/
+.DS_Store
+Thumbs.db
+
+# Project-local extraction binaries and tool caches
+.file-readers
+.ruff_cache/
+
+# Per-user archive, account state and local build artifacts
+*.sqlite*
+*.session
+*.db
+*.pem
+files/
+target/
+result
