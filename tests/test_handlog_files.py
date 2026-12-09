@@ -42,9 +42,9 @@ class HandbookFilesTest(unittest.TestCase):
     def test_normal_sync_reconciles_removed_references(self):
         with (
             tempfile.TemporaryDirectory() as folder,
+            Archive(folder) as archive,
             patch("cu_brief.handlog_files.download", return_value=b"content") as get,
         ):
-            archive = Archive(folder)
             self.addCleanup(archive.db.close)
             for article_text in (URL, URL, "link removed"):
                 scan = archive.start("handlog")
@@ -60,8 +60,7 @@ class HandbookFilesTest(unittest.TestCase):
             )
 
     def test_resumes_and_preserves_each_article_relationship(self):
-        with tempfile.TemporaryDirectory() as folder:
-            a = Archive(folder)
+        with tempfile.TemporaryDirectory() as folder, Archive(folder) as a:
             self.addCleanup(a.db.close)
             scan = a.start("handlog")
             for key, body in [("first", URL + "\n" + PDF), ("second", URL)]:

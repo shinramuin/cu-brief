@@ -9,7 +9,7 @@ Download the package for your computer from [Releases](https://github.com/shinra
 | System | Download | Start |
 | --- | --- | --- |
 | Debian, Ubuntu, Fedora or Arch Linux, x86-64 | `cu-brief-linux-x86_64.tar.gz` | Run `./cu-brief` in the extracted folder |
-| NixOS | `cu-brief-nixos-source.tar.gz` | Follow the NixOS instructions below |
+| NixOS, x86-64 | `cu-brief-linux-x86_64.tar.gz` | Run `nix-shell nixos.nix --run ./cu-brief` in the extracted folder |
 | Windows 10/11, x64, NTFS volume | `cu-brief-windows-x86_64.zip` | Extract all files, then open `CU Brief.cmd` |
 | macOS 15+ on Apple Silicon | `cu-brief-macos-arm64.tar.gz` | Open `CU Brief.command` in Terminal |
 | macOS 15+ on Intel | `cu-brief-macos-x86_64.tar.gz` | Open `CU Brief.command` in Terminal |
@@ -18,7 +18,7 @@ The desktop binaries are unsigned. The Linux build uses glibc 2.35 or later and 
 
 ### NixOS
 
-On a graphical session with an unlocked Secret Service keyring and a configured nixpkgs channel, extract the NixOS source archive, open a terminal in its root and run:
+The binary archive includes a Nix shell with the native dynamic loader, Python and Chromium. Start it with the command in the table above. For a source build, use a graphical session with an unlocked Secret Service keyring and a configured nixpkgs channel. From the source checkout run:
 
 ```sh
 nix-shell --run 'uv sync --frozen && apps/desktop/launch'

@@ -9,8 +9,7 @@ from cu_brief.cli import sync
 
 class SyncProgressTest(unittest.TestCase):
     def test_plan_and_per_source_progress_match_work_and_outcomes(self):
-        with tempfile.TemporaryDirectory() as folder:
-            archive = Archive(folder)
+        with tempfile.TemporaryDirectory() as folder, Archive(folder) as archive:
             self.addCleanup(archive.db.close)
             events = []
 

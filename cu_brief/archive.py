@@ -77,6 +77,12 @@ class Archive:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.db.close()
+
     def start(self, source, *, new_only=False, content=None):
         self.db.execute(
             """INSERT INTO runs VALUES(?,?,'running','','')

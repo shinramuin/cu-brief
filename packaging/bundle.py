@@ -54,6 +54,8 @@ def build(target):
         else:
             name = "CU Brief.command" if target.startswith("macos") else "cu-brief"
             shutil.copy2(ROOT / "packaging/cu-brief", app / name)
+        if target == "linux-x86_64":
+            shutil.copy2(ROOT / "packaging/nixos.nix", app)
         licenses = app / "third-party"
         licenses.mkdir()
         for path in (APP / "assets").glob("LICENSE-*"):

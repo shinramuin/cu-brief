@@ -11,8 +11,7 @@ DOC = PREFIX + "docs/plan(1).pdf"
 
 class LinkedFilesTest(unittest.TestCase):
     def test_discovery_uses_the_body_index_and_preserves_url_validation(self):
-        with tempfile.TemporaryDirectory() as folder:
-            a = Archive(folder)
+        with tempfile.TemporaryDirectory() as folder, Archive(folder) as a:
             self.addCleanup(a.db.close)
             scan = a.start("time")
             scan.put("chat", "match", "reply", "File", "📎" + DOC.upper())
@@ -39,8 +38,7 @@ class LinkedFilesTest(unittest.TestCase):
         self.assertEqual(links("Ссылка [PDF](" + DOC + ")."), {DOC: "plan(1).pdf"})
 
     def test_backfill_reconciles_source_relationships_and_resumes(self):
-        with tempfile.TemporaryDirectory() as folder:
-            a = Archive(folder)
+        with tempfile.TemporaryDirectory() as folder, Archive(folder) as a:
             self.addCleanup(a.db.close)
             scan = a.start("time")
             url = PREFIX + "z.txt"

@@ -39,9 +39,9 @@ class HandlogTest(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as folder,
+            Archive(folder) as a,
             patch.object(handlog, "fetch", side_effect=fetch),
         ):
-            a = Archive(folder)
             self.addCleanup(a.db.close)
 
             def sync():
