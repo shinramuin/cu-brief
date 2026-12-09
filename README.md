@@ -16,6 +16,8 @@ Download the package for your computer from [Releases](https://github.com/shinra
 
 The desktop binaries are unsigned. The Linux build uses glibc 2.35 or later and requires a graphical desktop with X11 or Wayland, an OpenGL/Vulkan or software graphics stack, and an unlocked Secret Service keyring. Windows uses Windows Credential Manager. macOS uses your login Keychain. Automatic system appearance monitoring and the extended accessibility adapter currently target GNOME/Linux.
 
+On **Intel macOS**, the pinned cryptography dependency builds from source on first launch. Install the Xcode Command Line Tools, Rust, and OpenSSL 3 beforehand. With Homebrew, use `brew install rust openssl@3`. [Dependency build instructions](https://cryptography.io/en/latest/installation/).
+
 ### NixOS
 
 The binary archive includes a Nix shell with the native dynamic loader, Python and Chromium. Start it with the command in the table above. For a source build, use a graphical session with an unlocked Secret Service keyring and a configured nixpkgs channel. From the source checkout run:
