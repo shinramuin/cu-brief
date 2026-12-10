@@ -180,19 +180,20 @@ async def store_message(scan, scope, channel, app, m, url, parent=""):
                     mime=file.mime_type or "",
                 )
             except Exception as exc:
+                detail = reason(exc)
+                scan.issue(f"{scope}/file/{filekey}", detail)
                 if scan.cached(scope, filekey, version):
-                    scan.issue(scope, reason(exc))
                     return key
                 scan.put(
                     scope,
                     filekey,
                     "attachment",
                     name,
-                    reason(exc),
+                    detail,
                     url,
                     channel=channel,
                     parent=key,
-                    coverage="unparsed",
+                    coverage="unavailable",
                     version=version,
                 )
     elif m.media and not readable_media(m):
@@ -227,6 +228,7 @@ async def collect(scan, creds, full):
             found.add(d.id)
             scope = str(d.id)
             with scan.guard(scope):
+                previous = scan.problem_count
                 cursor = scan.checkpoint(scope, full)
                 high = int(cursor or 0)
                 # Revisit the latest 100 IDs for edits. Older edits and deletions reconcile weekly.
@@ -249,7 +251,8 @@ async def collect(scan, creds, full):
                                 parent,
                             )
                     scan.db.commit()
-                scan.complete(scope, high, full=cursor is None)
+                if previous == scan.problem_count:
+                    scan.complete(scope, high, full=cursor is None)
         for missing in selected - found:
             scan.issue(
                 str(missing), "Selected chat is no longer visible to this account"

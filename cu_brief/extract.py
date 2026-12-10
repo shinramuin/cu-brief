@@ -25,6 +25,8 @@ AUDIO = set("mp3 mp4 m4a mov mkv webm ogg oga opus wav aac flac avi mpeg".split(
 IMAGE = set("png jpg jpeg webp tif tiff bmp gif".split())
 VIDEO = {"mp4", "mov", "mkv", "webm", "avi", "mpeg"}
 VISUAL_GAP = "\nVisual track not indexed."
+SAVED_PARSE_COVERAGE = """coverage NOT IN ('text','directory')
+    AND coverage IN ('deferred','unparsed','original')"""
 
 
 def deferred_media(name, mime, profile):
@@ -211,32 +213,38 @@ def extract(name, data, mime="", depth=0, *, profile=None):
     if ext == "pdf" or data.startswith(b"%PDF"):
         pages, missing = [], []
         for i, page in enumerate(PdfReader(io.BytesIO(data)).pages, 1):
-            content = (page.extract_text() or "").strip()
+            try:
+                content = (page.extract_text() or "").strip()
+            except Exception:
+                content = ""
             if not content:
                 if (
                     profile != "text"
                     and shutil.which("pdftoppm")
                     and shutil.which("tesseract")
                 ):
-                    with tempfile.TemporaryDirectory() as folder:
-                        prefix = str(Path(folder) / "page")
-                        execute(
-                            [
-                                "pdftoppm",
-                                "-f",
-                                str(i),
-                                "-l",
-                                str(i),
-                                "-r",
-                                "150",
-                                "-singlefile",
-                                "-png",
-                                "-",
-                                prefix,
-                            ],
-                            data,
-                        )
-                        content = ocr(Path(prefix + ".png").read_bytes())
+                    try:
+                        with tempfile.TemporaryDirectory() as folder:
+                            prefix = str(Path(folder) / "page")
+                            execute(
+                                [
+                                    "pdftoppm",
+                                    "-f",
+                                    str(i),
+                                    "-l",
+                                    str(i),
+                                    "-r",
+                                    "150",
+                                    "-singlefile",
+                                    "-png",
+                                    "-",
+                                    prefix,
+                                ],
+                                data,
+                            )
+                            content = ocr(Path(prefix + ".png").read_bytes())
+                    except (Problem, OSError, subprocess.SubprocessError):
+                        content = ""
                 if not content:
                     missing.append(str(i))
             pages.append(content)
@@ -345,12 +353,15 @@ def attachment(
             )
             cached = True
     path = original_path(scan.archive, scan.source, scope, key, version)
-    if cached and path:
-        return
-    transcript = None
+    transcript = (
+        saved_video_transcript(scan, scope, key, version)
+        if not cached
+        and version
+        and is_video(Path(name).suffix.lower().lstrip("."), mime)
+        else None
+    )
+    file_issue = f"{scope}/file/{key}"
     try:
-        if version and is_video(Path(name).suffix.lower().lstrip("."), mime):
-            transcript = saved_video_transcript(scan, scope, key, version)
         if not path:
             path = save_original(
                 scan.archive,
@@ -362,27 +373,32 @@ def attachment(
                 loader(),
                 channel=channel,
             )
-        if cached:
-            return
-        if transcript is None:
-            profile = content or "all"
-            skipped = deferred_media(name, mime, profile)
-            if skipped:
-                body, status = skipped, "deferred"
-            else:
-                body, status = extract(
-                    name, extraction_bytes(path), mime, profile=content
-                )
-            if not body.strip():
-                raise Problem("File contained no extractable text")
     except Exception as exc:
+        body, status = reason(exc), "unavailable"
+        scan.issue(file_issue, body)
         if cached or transcript is not None:
-            scan.issue(scope, reason(exc))
+            return
+    else:
+        scan.db.execute(
+            "DELETE FROM issues WHERE source=? AND scope=?", (scan.source, file_issue)
+        )
         if cached:
             return
-        body, status = reason(exc), "unparsed"
-    if transcript is not None:
-        body, status = transcript, "partial"
+        if transcript is not None:
+            body, status = transcript, "partial"
+        else:
+            try:
+                skipped = deferred_media(name, mime, content or "all")
+                if skipped:
+                    body, status = skipped, "deferred"
+                else:
+                    body, status = extract(
+                        name, extraction_bytes(path), mime, profile=content
+                    )
+                if not body.strip():
+                    raise Problem("File contained no extractable text")
+            except Exception as exc:
+                body, status = reason(exc), "unparsed"
     scan.put(
         scope,
         key,
@@ -399,32 +415,38 @@ def attachment(
 
 
 def extraction_state(content, mime):
-    if not content:
+    if not content and not mime:
         return ""
+    content = content or "all"
     # Keep the decoder hint for saved originals with names such as "inline-3".
     mime = mime.partition(";")[0].strip().lower()
     suffix = ":" + mime if re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mime) else ""
     return "parse:" + content + suffix
 
 
+def extraction_mime(state):
+    parts = state.split(":", 2)
+    return parts[2] if len(parts) == 3 and parts[0] == "parse" else ""
+
+
 def parse_deferred(archive, source, profile, on_record):
-    """Upgrade intentionally deferred originals locally, without changing history cursors."""
+    """Retry deferred or failed extraction from originals already saved locally."""
     from .archive import VISIBLE_RECORD
 
     ids = archive.db.execute(
-        f"""SELECT id FROM records r WHERE source=? AND {VISIBLE_RECORD} AND coverage NOT IN ('text','directory')
-           AND coverage='deferred' ORDER BY id""",
+        f"""SELECT id FROM records r WHERE source=? AND {VISIBLE_RECORD}
+           AND {SAVED_PARSE_COVERAGE} ORDER BY id""",
         (source,),
     ).fetchall()
     complete = True
     for (rid,) in ids:
         row = archive.db.execute(
-            "SELECT scope,key,title,version,state FROM records WHERE id=? AND coverage='deferred'",
+            f"SELECT scope,key,title,version,state,coverage FROM records WHERE id=? AND {SAVED_PARSE_COVERAGE}",
             (rid,),
         ).fetchone()
-        if not row or reuse_extraction("deferred", row["state"], profile):
+        if not row or reuse_extraction(row["coverage"], row["state"], profile):
             continue
-        mime = row["state"].split(":", 2)[-1] if row["state"].count(":") == 2 else ""
+        mime = extraction_mime(row["state"])
         if deferred_media(row["title"], mime, profile):
             continue
         try:
@@ -432,8 +454,11 @@ def parse_deferred(archive, source, profile, on_record):
                 archive, source, row["scope"], row["key"], row["version"]
             )
             if path is None:
-                complete = False
+                # A failed download needs a file retry before it is eligible here.
+                if row["coverage"] == "deferred":
+                    complete = False
                 continue
+            on_record()
             body, status = extract(
                 row["title"], extraction_bytes(path), mime, profile=profile
             )
@@ -442,7 +467,7 @@ def parse_deferred(archive, source, profile, on_record):
                 continue
             archive.db.execute(
                 """UPDATE records SET body=?,coverage=?,state=? WHERE id=? AND version=?
-                   AND state=? AND coverage='deferred'""",
+                   AND state=? AND coverage=?""",
                 (
                     clean(body),
                     status,
@@ -450,10 +475,9 @@ def parse_deferred(archive, source, profile, on_record):
                     rid,
                     row["version"],
                     row["state"],
+                    row["coverage"],
                 ),
             )
         except Exception:
             complete = False
-        finally:
-            on_record()
     return complete

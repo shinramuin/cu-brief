@@ -1,6 +1,6 @@
 [project]
 name = "cu-brief"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local Central University archive and attention brief"
 license = "MIT"
 requires-python = ">=3.11"

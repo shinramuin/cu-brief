@@ -190,6 +190,12 @@ def sync(scan, creds, full=False):
                 continue
             if entry.unavailable:
                 unavailable += 1
+                if scan.db.execute(
+                    """UPDATE records SET seen=? WHERE source='handlog' AND scope=? AND key=?
+                       AND coverage IN ('text','directory')""",
+                    (scan.tag, SCOPE, entry.path),
+                ).rowcount:
+                    continue
                 scan.put(
                     SCOPE,
                     entry.path,

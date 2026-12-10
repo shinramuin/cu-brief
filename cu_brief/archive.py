@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .sync_modes import known
+from .sync_modes import RETRYABLE_RECORD, known
 from .common import SOURCES, Problem, clean, now, reason, safe_url, stamp
 
 
@@ -265,13 +265,13 @@ class Scan:
                 )
                 return
         write = self.db.execute(
-            """INSERT INTO records(source,scope,key,kind,title,body,url,channel,author,parent,
+            f"""INSERT INTO records AS r(source,scope,key,kind,title,body,url,channel,author,parent,
              published,due,state,coverage,version,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(source,scope,key) DO UPDATE SET
              kind=excluded.kind,title=excluded.title,body=excluded.body,url=excluded.url,
              channel=excluded.channel,author=excluded.author,parent=excluded.parent,published=excluded.published,
              due=excluded.due,state=excluded.state,coverage=excluded.coverage,version=excluded.version,seen=excluded.seen
-             WHERE NOT ?""",
+             WHERE NOT ? OR {RETRYABLE_RECORD}""",
             (
                 self.source,
                 str(scope),
@@ -363,10 +363,14 @@ class Scan:
                 (self.source,),
             ).fetchone()[0]
         )
+        if self.new_only and not n:
+            self.db.execute(
+                "DELETE FROM issues WHERE source=? AND scope='account'", (self.source,)
+            )
         self.db.execute(
             """UPDATE runs SET result=?,detail=?,success=CASE WHEN ?=0 THEN ? ELSE success END WHERE source=?""",
             (
-                "partial" if n else "ok",
+                "failed" if error else "partial" if n else "ok",
                 error or (f"{n} coverage issue(s)" if n else ""),
                 n,
                 now(),

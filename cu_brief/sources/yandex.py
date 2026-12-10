@@ -12,7 +12,7 @@ from defusedxml import ElementTree as ET
 from icalendar import Calendar
 import recurring_ical_events
 
-from ..sync_modes import known
+from ..sync_modes import known, pending_downloads
 from ..auth import save
 from ..extract import attachment, max_bytes
 from ..common import Api, Problem, YANDEX, checked, same_origin, session, stamp
@@ -192,7 +192,7 @@ def _parse(scan, scope, raw, name, resource):
     for e in cal.walk():
         if e.name not in {"VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY"}:
             continue
-        if known(scan, scope, key(e)):
+        if known(scan, scope, key(e)) and not pending_downloads(scan, scope, key(e)):
             continue
         title = str(e.get("SUMMARY") or e.name)
         due = event_date(e, "DUE")
@@ -325,6 +325,7 @@ def sync_web(scan, creds):
             scope = "layer/" + str(layer["id"])
             scopes.add(scope)
             with scan.guard(scope):
+                previous = scan.problem_count
                 if layer.get("isOwner"):
                     # This is the private iCal download available on the calendar's Export tab.
                     token = model(
@@ -339,7 +340,8 @@ def sync_web(scan, creds):
                         params={"private_token": token, "tz_id": "Europe/Moscow"},
                     ) as r:
                         parse(scan, scope, r.content, layer["name"])
-                    scan.complete(scope)
+                    if previous == scan.problem_count:
+                        scan.complete(scope)
                 else:
                     # Shared layers can expose only a date-range view through the web client.
                     day = datetime.now(ZONE).date()
@@ -403,6 +405,7 @@ def sync(scan, creds, full=False):
             scope = "feed/" + hashlib.sha256(url.encode()).hexdigest()[:20]
             scopes.add(scope)
             with scan.guard(scope):
+                previous = scan.problem_count
                 validate_feed(url)
                 with (
                     session() as http,
@@ -411,7 +414,8 @@ def sync(scan, creds, full=False):
                     ) as r,
                 ):
                     parse(scan, scope, r.content, f"Yandex calendar {i}")
-                scan.complete(scope)
+                if previous == scan.problem_count:
+                    scan.complete(scope)
     else:
         api = dav_client(creds)
         try:

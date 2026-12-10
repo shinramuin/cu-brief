@@ -5,9 +5,11 @@ import time
 from datetime import datetime
 from urllib.parse import quote
 
+from requests import RequestException
+
 from ..sync_modes import known
 from ..archive import Scan
-from ..common import Api, Problem, TIME, render, stamp
+from ..common import Api, Problem, TIME, reason, render, stamp
 from ..extract import attachment
 
 ROOT = "/api/v4"
@@ -62,7 +64,17 @@ def history(api, cid, cursor, *, new_only=False):
         if before:
             params["before"] = before
         batch = api.json(path, **params)
-        order, posts = batch["order"], batch["posts"]
+        order, posts = batch.get("order"), batch.get("posts")
+        if (
+            not isinstance(order, list)
+            or not isinstance(posts, dict)
+            or (not order and posts)
+            or any(
+                not isinstance(post_id, str) or post_id not in posts
+                for post_id in order
+            )
+        ):
+            raise Problem("Unexpected Time post list")
         yield posts, not (new_only and cursor)
         if not order:
             break
@@ -87,7 +99,7 @@ def _authors(api, me):
                 authors[uid] = api.json(ROOT + "/users/" + quote(uid, safe=""))[
                     "username"
                 ]
-            except Problem:
+            except (Problem, RequestException, KeyError, TypeError):
                 authors[uid] = uid
         return authors.get(uid, "")
 
@@ -117,29 +129,36 @@ def _store_post(scan, api, me, author, cid, name, page, pid, p):
         )
     infos = {x["id"]: x for x in (p.get("metadata") or {}).get("files", [])}
     for fid in set(p.get("file_ids") or []) | set(infos):
-        if known(scan, cid, pid + "/file/" + fid):
+        key = pid + "/file/" + fid
+        if known(scan, cid, key):
             continue
         info = infos.get(fid)
         if not info:
             try:
                 info = api.json(f"{ROOT}/files/{fid}/info")
-            except Problem as exc:
-                scan.put(
-                    cid,
-                    pid + "/file/" + fid,
-                    "attachment",
-                    "Time attachment",
-                    str(exc),
-                    url,
-                    parent=pid,
-                    channel=name,
-                    coverage="unparsed",
-                )
+            except (Problem, RequestException) as exc:
+                detail = reason(exc)
+                scan.issue(f"{cid}/file/{key}", detail)
+                if not scan.db.execute(
+                    "SELECT 1 FROM records WHERE source='time' AND scope=? AND key=? AND version!=''",
+                    (cid, key),
+                ).fetchone():
+                    scan.put(
+                        cid,
+                        key,
+                        "attachment",
+                        "Time attachment",
+                        detail,
+                        url,
+                        parent=pid,
+                        channel=name,
+                        coverage="unavailable",
+                    )
                 continue
         attachment(
             scan,
             cid,
-            pid + "/file/" + fid,
+            key,
             info.get("update_at", fid),
             info.get("name", fid),
             url,

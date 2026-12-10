@@ -3,6 +3,8 @@
 import json
 from urllib.parse import urljoin
 
+from requests import Timeout
+
 from ..common import Problem, checked, safe_url, session
 from .handlog import ARTICLE, READER, SEED, Entry
 
@@ -14,16 +16,20 @@ def search_page(page):
             "__pagination": {"page": page, "per_page": 100},
         }
     }
-    with (
-        session() as client,
-        client.post(
-            READER + "/api/v1/wiki/ql",
-            json={"query": query},
-            allow_redirects=False,
-            timeout=(10, 25),
-        ) as response,
-    ):
-        return checked(response).json()
+    # This POST is a read-only search. Retry a transient read timeout once.
+    with session() as client:
+        for attempt in range(2):
+            try:
+                with client.post(
+                    READER + "/api/v1/wiki/ql",
+                    json={"query": query},
+                    allow_redirects=False,
+                    timeout=(10, 25),
+                ) as response:
+                    return checked(response).json()
+            except Timeout:
+                if attempt:
+                    raise
 
 
 def path_for(space, article):

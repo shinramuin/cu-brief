@@ -135,13 +135,13 @@ def sync(
 
 
 def parse_saved(archive, sources, content, progress):
-    from .extract import parse_deferred
+    from .extract import SAVED_PARSE_COVERAGE, parse_deferred
 
     # Match the sparse coverage index on existing archives.
     pending = {
         row[0]
         for row in archive.db.execute(
-            f"SELECT DISTINCT source FROM records r WHERE {VISIBLE_RECORD} AND coverage NOT IN ('text','directory') AND coverage='deferred'"
+            f"SELECT DISTINCT source FROM records r WHERE {VISIBLE_RECORD} AND {SAVED_PARSE_COVERAGE}"
         )
     }
     sources = [s for s in dict.fromkeys(sources or SOURCES) if s in pending]
@@ -261,7 +261,7 @@ def arguments():
             scope_flags.add_argument(
                 "--saved-files",
                 action="store_true",
-                help="Parse deferred local originals without contacting sources",
+                help="Retry deferred or failed extraction from saved originals without contacting sources",
             )
             p.add_argument(
                 "--content",
@@ -314,7 +314,9 @@ def arguments():
     p.add_argument("--channel", default="")
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--limit", type=bounded(1, 200), default=30)
-    p = cmd.add_parser("entry", help="Read dashboard entry contents and attachment availability")
+    p = cmd.add_parser(
+        "entry", help="Read dashboard entry contents and attachment availability"
+    )
     p.add_argument("id", type=int)
     p = cmd.add_parser("open-original", help="Open a saved document or its folder")
     p.add_argument("id", type=int)
@@ -332,11 +334,20 @@ def arguments():
         action="store_true",
         help="Save the local report to the archive directory",
     )
-    p = cmd.add_parser("mcp", help="Start the local archive MCP server on standard input/output")
-    p.add_argument("--drafts", nargs="+", choices=("lms", "time", "mail"), default=[],
-                   help="Allow the agent to prepare local drafts for these services")
+    p = cmd.add_parser(
+        "mcp", help="Start the local archive MCP server on standard input/output"
+    )
+    p.add_argument(
+        "--drafts",
+        nargs="+",
+        choices=("lms", "time", "mail"),
+        default=[],
+        help="Allow the agent to prepare local drafts for these services",
+    )
     cmd.add_parser("drafts", help="List local messages awaiting review")
-    p = cmd.add_parser("review-draft", help="Review one exact message in a native CU Brief window")
+    p = cmd.add_parser(
+        "review-draft", help="Review one exact message in a native CU Brief window"
+    )
     p.add_argument("id")
     return parser.parse_args()
 
@@ -474,8 +485,13 @@ def main():
             if args.cmd == "retry-files":
                 from .retry_files import retry
 
-                dump(retry(a, args.source or ("lms", "mail", "time")))
-                return 0
+                results = retry(a, args.source or ("lms", "mail", "time"))
+                dump(results)
+                return (
+                    2
+                    if any(s["failed"] or s["deferred"] for s in results.values())
+                    else 0
+                )
             if args.cmd == "sync":
                 emit = print_progress if args.progress_json else None
                 if args.saved_files:
@@ -512,8 +528,9 @@ def main():
                     [
                         dict(r)
                         for r in a.db.execute(
-                            """SELECT id,source,title,url,coverage,substr(body,-350) detail
-                     FROM records WHERE coverage!='text' ORDER BY source,id LIMIT 100 OFFSET ?""",
+                            f"""SELECT id,source,title,url,coverage,substr(body,-350) detail
+                     FROM records r WHERE {VISIBLE_RECORD} AND coverage NOT IN ('text','directory')
+                     ORDER BY source,id LIMIT 100 OFFSET ?""",
                             (max(0, args.offset),),
                         )
                     ]

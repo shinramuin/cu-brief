@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import hashlib
 from urllib.parse import urlsplit
 
-from ..sync_modes import known
+from ..sync_modes import known, pending_downloads
 from ..common import Api, LMS_HOSTS, Problem, checked, render, session
 from ..extract import attachment
 
@@ -35,10 +35,15 @@ def listing(api, path, limit=200):
             if total is not None and offset < int(total):
                 raise Problem("LMS collection ended before its reported total")
             break
-        signature = tuple(str(i.get("id", i)) for i in items)
-        if signature in seen:
-            raise Problem("LMS repeated a page before the collection was complete")
-        seen.add(signature)
+        keys = {
+            ("id", str(item["id"]))
+            if item.get("id") is not None
+            else ("row", repr(item))
+            for item in items
+        }
+        if keys & seen or len(keys) != len(items):
+            raise Problem("LMS repeated entries before the collection was complete")
+        seen.update(keys)
         yield from items
         offset += len(items)
         if (total is not None and offset >= int(total)) or (
@@ -193,6 +198,7 @@ def collect_work(scan, api, task_links):
     for taskid in sorted(tasks.keys() | deadlines.keys() | task_links.keys()):
         scope = f"task/{taskid}"
         with scan.guard(scope):
+            previous = scan.problem_count
             task, d = tasks.get(taskid, {}), deadlines.get(taskid, {})
 
             def entity(key):
@@ -217,8 +223,14 @@ def collect_work(scan, api, task_links):
                 else task.get("state") or d.get("state", "")
             )
             due = d.get("deadline") or task.get("deadline") or exercise.get("deadline")
-            if not known(scan, scope, "task"):
-                if not getattr(scan, "new_only", False):
+            if not known(scan, scope, "task") or pending_downloads(scan, scope, "task"):
+                if (
+                    not getattr(scan, "new_only", False)
+                    and not scan.db.execute(
+                        "SELECT 1 FROM records WHERE source='lms' AND scope=? AND key='task'",
+                        (scope,),
+                    ).fetchone()
+                ):
                     scan.put(
                         scope,
                         "task",
@@ -229,8 +241,13 @@ def collect_work(scan, api, task_links):
                         channel=name,
                         due=due,
                         state=state,
+                        coverage="partial",
                     )
                 detail = api.json(ROOT + f"/tasks/{taskid}")
+                if not isinstance(detail, dict) or (
+                    "id" in detail and str(detail["id"]) != str(taskid)
+                ):
+                    raise Problem("Unexpected LMS task detail")
                 ex = detail.get("exercise") or exercise
                 if (detail.get("course") or {}).get("isArchived"):
                     state = "archived"
@@ -250,7 +267,7 @@ def collect_work(scan, api, task_links):
                 store_files(scan, api, scope, "task", detail, url, name)
             for i, comment in enumerate(listing(api, f"/tasks/{taskid}/comments")):
                 key = "comment/" + str(comment.get("id", i))
-                if known(scan, scope, key):
+                if known(scan, scope, key) and not pending_downloads(scan, scope, key):
                     continue
                 scan.put(
                     scope,
@@ -264,7 +281,8 @@ def collect_work(scan, api, task_links):
                     published=comment.get("createdAt") or comment.get("created"),
                 )
                 store_files(scan, api, scope, key, comment, url, name)
-            scan.complete(scope)
+            if previous == scan.problem_count:
+                scan.complete(scope)
     return tasks.keys() | deadlines.keys() | task_links.keys()
 
 

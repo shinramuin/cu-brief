@@ -58,6 +58,8 @@ For agent access, configure your MCP client to launch the installed `cu-brief` e
 
 `CU_BRIEF_HOME` overrides the archive directory. `CU_PROXY` optionally configures a proxy. `CU_COURSEWORK_HOME` opts into matching local coursework filenames for assignment checklists. Originals need a filesystem with hard-link support. Treat the archive and files as private.
 
+Use `uv run --frozen cu-brief sync --saved-files --content ocr` to retry failed extraction on saved originals offline. Use `--source time` to limit the scope, or `--content all` to include speech. Use `save-files` first for missing originals.
+
 ## Development
 
 ```sh

@@ -1572,6 +1572,7 @@ impl Ui {
                     "ok" => l.t("Успешно", "Successful"),
                     "running" => l.t("Выполняется", "Running"),
                     "partial" => l.t("Частично", "Partial"),
+                    "failed" => l.t("Ошибка", "Failed"),
                     _ => l.t("Нет подтверждения", "Unconfirmed"),
                 };
                 cell = cell.push(self.body(

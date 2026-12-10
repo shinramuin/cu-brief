@@ -6,8 +6,14 @@ from functools import lru_cache
 
 from .archive import TIME_MEMBER_RECORD
 from .auth import credentials
-from .common import Api, Problem, TIME, clean
-from .extract import extract, extraction_bytes, read_response
+from .common import Api, Problem, TIME, clean, reason
+from .extract import (
+    extract,
+    extraction_bytes,
+    extraction_mime,
+    extraction_state,
+    read_response,
+)
 from .library import DiskReserve, original_path, save_original
 from .sources import lms
 from .yandex_web import BASE, bootstrap
@@ -20,12 +26,16 @@ def loader(source):
     base = {"time": TIME, "mail": BASE["mail"]}.get(source, cred.get("base"))
     api = Api(base, cred)
     if source == "mail":
-        config, docs = bootstrap(api)
-        prefix = next(
-            d["api"]["message-source"]
-            for d in docs
-            if isinstance(d.get("api"), dict) and d["api"].get("message-source")
-        )
+        try:
+            config, docs = bootstrap(api)
+            prefix = next(
+                d["api"]["message-source"]
+                for d in docs
+                if isinstance(d.get("api"), dict) and d["api"].get("message-source")
+            )
+        except BaseException:
+            api.http.close()
+            raise
 
         @lru_cache(maxsize=1)
         def original(mid):
@@ -68,13 +78,47 @@ def loader(source):
 
         def get(row):
             fid = row["key"].rsplit("/", 1)[-1]
-            if row["version"]:
-                info = api.json(f"/api/v4/files/{fid}/info")
-                if str(info.get("update_at", fid)) != row["version"]:
-                    raise Problem("Time file changed. Sync Time again")
-            return api.request("GET", f"/api/v4/files/{fid}", stream=True), ""
+            info = api.json(f"/api/v4/files/{fid}/info")
+            if row["version"] and str(info.get("update_at", fid)) != row["version"]:
+                raise Problem("Time file changed. Sync Time again")
+            return api.request("GET", f"/api/v4/files/{fid}", stream=True), info.get(
+                "mime_type"
+            ) or ""
 
     return api, get
+
+
+def record_saved_original(archive, row, mime):
+    """Make a successful backfill eligible for offline extraction."""
+    coverage = row["coverage"]
+    state = row["state"]
+    if coverage in ("pending", "unavailable"):
+        coverage = "original"
+    if (
+        mime
+        and not extraction_mime(state)
+        and coverage in ("original", "unparsed", "deferred")
+    ):
+        profile = state.split(":")[1] if state.startswith("parse:") else "all"
+        state = extraction_state(profile, mime)
+    if coverage != row["coverage"] or state != row["state"]:
+        updated = archive.db.execute(
+            """UPDATE records SET coverage=?,state=? WHERE id=? AND version=? AND coverage=? AND state=?""",
+            (coverage, state, row["id"], row["version"], row["coverage"], row["state"]),
+        )
+        if updated.rowcount:
+            archive.db.execute(
+                """DELETE FROM issues WHERE source=? AND scope=?
+                   AND EXISTS (SELECT 1 FROM records WHERE id=? AND version=?)""",
+                (
+                    row["source"],
+                    f"{row['scope']}/file/{row['key']}",
+                    row["id"],
+                    row["version"],
+                ),
+            )
+            return dict(row, coverage=coverage, state=state)
+    return row
 
 
 def retry(archive, sources):
@@ -89,7 +133,8 @@ def retry(archive, sources):
         if not ids:
             continue
         api = fetch = None
-        improved = 0
+        stop_downloads = False
+        counts = {"checked": 0, "improved": 0, "failed": 0, "deferred": 0}
         try:
             for rid in ids:
                 row = archive.db.execute(
@@ -98,15 +143,21 @@ def retry(archive, sources):
                 ).fetchone()
                 if not row:
                     continue
+                downloading = False
                 try:
                     path = original_path(
                         archive, source, row["scope"], row["key"], row["version"]
                     )
-                    mime = ""
+                    mime = extraction_mime(row["state"])
                     if not path:
+                        if stop_downloads:
+                            counts["deferred"] += 1
+                            continue
+                        downloading = True
                         if fetch is None:
                             api, fetch = loader(source)
-                        data, mime = fetch(row)
+                        data, fetched_mime = fetch(row)
+                        mime = fetched_mime or mime
                         path = save_original(
                             archive,
                             source,
@@ -117,26 +168,46 @@ def retry(archive, sources):
                             data,
                             channel=row["channel"],
                         )
+                        downloading = False
+                        row = record_saved_original(archive, row, mime)
                     text, status = extract(row["title"], extraction_bytes(path), mime)
-                    if not text.strip():
-                        continue
-                except Exception:
-                    # Preserve existing text and original source evidence for the next retry.
+                except Exception as exc:
+                    detail = reason(exc)
+                    counts["failed"] += 1
+                    counts["checked"] += 1
+                    counts.setdefault("first_error", detail)
+                    if downloading and (
+                        fetch is None
+                        or isinstance(exc, DiskReserve)
+                        or "HTTP 401" in detail
+                        or "session expired" in detail.lower()
+                    ):
+                        stop_downloads = True
                     continue
-                if (
+                counts["checked"] += 1
+                if text.strip() and (
                     status == "text"
                     or status == "partial"
-                    and row["coverage"] == "unparsed"
+                    and row["coverage"]
+                    in ("unparsed", "unavailable", "pending", "original", "deferred")
                 ):
                     cur = archive.db.execute(
-                        """UPDATE records SET body=?,coverage=? WHERE id=? AND version=? AND coverage=?""",
-                        (clean(text), status, rid, row["version"], row["coverage"]),
+                        """UPDATE records SET body=?,coverage=?,state=? WHERE id=? AND version=? AND coverage=? AND state=?""",
+                        (
+                            clean(text),
+                            status,
+                            extraction_state("all", mime),
+                            rid,
+                            row["version"],
+                            row["coverage"],
+                            row["state"],
+                        ),
                     )
-                    improved += cur.rowcount
+                    counts["improved"] += cur.rowcount
         finally:
             if api:
                 api.http.close()
-        results[source] = {"checked": len(ids), "improved": improved}
+        results[source] = counts
     return results
 
 
@@ -197,8 +268,6 @@ def _telegram_reader():
 
 def backfill(archive, sources, limit=None, progress=None):
     """Populate missing originals without re-decoding files or rereading whole chats."""
-    from .common import reason
-
     if limit is not None and limit < 0:
         raise ValueError("limit must be nonnegative")
     archive.db.execute("""CREATE TABLE IF NOT EXISTS file_backfill_failures(
@@ -224,7 +293,7 @@ def backfill(archive, sources, limit=None, progress=None):
         try:
             for rid in ids:
                 row = archive.db.execute(
-                    f"SELECT id,source,scope,key,version,parent,title,channel FROM records r WHERE id=? AND source=? AND kind='attachment' AND {TIME_MEMBER_RECORD}",
+                    f"SELECT id,source,scope,key,version,parent,title,channel,coverage,state FROM records r WHERE id=? AND source=? AND kind='attachment' AND {TIME_MEMBER_RECORD}",
                     (rid, source),
                 ).fetchone()
                 if not row:
@@ -232,6 +301,7 @@ def backfill(archive, sources, limit=None, progress=None):
                 if original_path(
                     archive, source, row["scope"], row["key"], row["version"]
                 ):
+                    record_saved_original(archive, row, "")
                     totals["existing"] += 1
                     continue
                 if source not in ("mail", "time", "lms", "telegram") or (
@@ -254,7 +324,7 @@ def backfill(archive, sources, limit=None, progress=None):
                         else:
                             api, fetch = loader(source)
                             close = api.http.close
-                    data, _ = fetch(row)
+                    data, mime = fetch(row)
                     save_original(
                         archive,
                         source,
@@ -265,6 +335,7 @@ def backfill(archive, sources, limit=None, progress=None):
                         data,
                         channel=row["channel"],
                     )
+                    record_saved_original(archive, row, mime)
                     archive.db.execute(
                         "DELETE FROM file_backfill_failures WHERE record_id=?", (rid,)
                     )

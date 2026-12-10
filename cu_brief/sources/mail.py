@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 
-from ..sync_modes import known
+from ..sync_modes import known, pending_downloads
 from ..common import Api, Problem, render
 from ..extract import attachment, read_response
 from ..library import original_path
@@ -44,11 +44,9 @@ def messages(api, config, fid):
                 raise Problem("Mail folder ended before its reported last page")
             break
         ids = {str(i["mid"]) for i in rows}
-        if not ids - seen:
-            raise Problem("Mail repeated a page before the folder was complete")
-        for item in rows:
-            if str(item["mid"]) not in seen:
-                yield item
+        if ids & seen or len(ids) != len(rows):
+            raise Problem("Mail repeated entries before the folder was complete")
+        yield from rows
         seen.update(ids)
         first += len(rows)
         more = page.get("details", {}).get("has-more")
@@ -179,7 +177,9 @@ def sync(scan, creds, full=False):
                 for item in messages(api, config, fid):
                     mid = str(item["mid"])
                     ids.add(mid)
-                    if known(scan, scope, mid):
+                    if known(scan, scope, mid) and not pending_downloads(
+                        scan, scope, mid
+                    ):
                         continue
                     # A folder move or a size change invalidates this copy.
                     if not full and scan.cached(scope, mid, item.get("size", "")):
@@ -223,17 +223,21 @@ def sync(scan, creds, full=False):
                             )
                             import_message(scan, scope, folder, item, raw, state)
                         except Exception:
-                            scan.put(
-                                scope,
-                                mid,
-                                "email",
-                                item.get("subject") or "(no subject)",
-                                item.get("firstline", ""),
-                                url,
-                                channel=folder,
-                                coverage="partial",
-                                published=(item.get("date") or {}).get("iso"),
-                            )
+                            if not scan.db.execute(
+                                "SELECT 1 FROM records WHERE source='mail' AND scope=? AND key=? AND coverage='text'",
+                                (scope, mid),
+                            ).fetchone():
+                                scan.put(
+                                    scope,
+                                    mid,
+                                    "email",
+                                    item.get("subject") or "(no subject)",
+                                    item.get("firstline", ""),
+                                    url,
+                                    channel=folder,
+                                    coverage="partial",
+                                    published=(item.get("date") or {}).get("iso"),
+                                )
                             raise
                 if len(ids) < int(info.get("count") or 0):
                     scan.issue(

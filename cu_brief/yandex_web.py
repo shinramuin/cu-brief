@@ -13,7 +13,14 @@ def page(api, path="/"):
         with api.http.get(url, timeout=(8, 20), allow_redirects=False) as res:
             if res.is_redirect:
                 target = urljoin(url, res.headers["Location"])
-                if urlsplit(target).hostname == "passport.yandex.ru":
+                location = urlsplit(target)
+                if location.scheme == "https" and (
+                    location.netloc == "passport.yandex.ru"
+                    or (
+                        location.netloc == "id.yandex.ru"
+                        and location.path.rstrip("/") == "/auth"
+                    )
+                ):
                     name = "mail" if api.base == BASE["mail"] else "yandex"
                     raise Problem(
                         f"Yandex session expired. Run cu-brief connect {name}"
@@ -59,7 +66,11 @@ def authorized(source, creds, *, pull=False):
                     )
                 ):
                     if pull:
-                        name, key = ("folders", "folder") if source == "mail" else ("get-user-layers", "layers")
+                        name, key = (
+                            ("folders", "folder")
+                            if source == "mail"
+                            else ("get-user-layers", "layers")
+                        )
                         if not isinstance(model(api, config, name, {}).get(key), list):
                             raise Problem("Unexpected Yandex collection list")
                     return True
