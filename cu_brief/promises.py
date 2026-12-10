@@ -2,6 +2,8 @@
 
 import re
 
+from .archive import VISIBLE_RECORD
+
 _COMMITMENT = re.compile(
     r"\b(?:донесу|принесу|отнесу|заберу|передам|скину|пришлю|отправлю|вышлю|"
     r"перешлю|закину|загружу|прикреплю|выложу|сделаю|доделаю|подготовлю|"
@@ -143,8 +145,8 @@ def promise_evidence(archive, record_id, *, offset=0, limit=20):
 
 def promises(archive, marks_reader):
     result = []
-    for row in archive.db.execute("""SELECT id,source,key,scope,parent,channel,published,body FROM records
-       WHERE source='time' AND state='own' AND kind IN ('message','reply')
+    for row in archive.db.execute(f"""SELECT id,source,key,scope,parent,channel,published,body FROM records r
+       WHERE {VISIBLE_RECORD} AND source='time' AND state='own' AND kind IN ('message','reply')
        ORDER BY published DESC,id DESC"""):
         text = promise_text(row)
         if text:

@@ -4,7 +4,7 @@ import re
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .archive import COLUMNS
+from .archive import COLUMNS, VISIBLE_RECORD
 
 ZONE = ZoneInfo("Europe/Moscow")
 CLOSED = {
@@ -58,7 +58,7 @@ def attention(archive, days=7, at=None):
         AND (kind IN ('assignment','calendar task','event') OR
              (state!='own' AND (state!='' OR (published>=? AND published<?) OR
                (published!='' AND published NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'))))
-        AND (r.source!='time' OR NOT EXISTS(SELECT 1 FROM channels c WHERE c.id=r.scope AND c.joined=0))
+        AND {VISIBLE_RECORD}
       ORDER BY r.id"""
     for rec in archive.db.execute(sql, (first_date, after_last_date)):
         row = dict(rec)

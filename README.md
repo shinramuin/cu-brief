@@ -36,6 +36,8 @@ The shell uses the Nix Python and Chromium. The first launch compiles the deskto
 
 Sign-in uses an installed Chrome, Chromium, or Windows Edge. Set `CU_CHROME` to an executable path to choose a browser. Alternatively, in the extracted package, run `uv run --frozen playwright install chromium`. The app uses the Playwright Node runtime; an external Node.js is a fallback. Telegram needs separate setup. Enable Handlog only if you have permission to mirror its content.
 
+Time automatically syncs the active public and private channels you belong to and all accessible direct messages and group chats, including muted chats and chats hidden from the sidebar. Channel changes take effect on refresh. Earlier records from excluded channels stay on disk and are omitted from ordinary searches.
+
 ## Local access
 
 From the package or source directory:

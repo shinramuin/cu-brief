@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .archive import Archive
+from .archive import Archive, VISIBLE_RECORD
 from .attention import brief
 from .auth import connect, credentials, configured_sources
 from .common import Problem, SOURCES, reason
@@ -141,7 +141,7 @@ def parse_saved(archive, sources, content, progress):
     pending = {
         row[0]
         for row in archive.db.execute(
-            "SELECT DISTINCT source FROM records WHERE coverage NOT IN ('text','directory') AND coverage='deferred'"
+            f"SELECT DISTINCT source FROM records r WHERE {VISIBLE_RECORD} AND coverage NOT IN ('text','directory') AND coverage='deferred'"
         )
     }
     sources = [s for s in dict.fromkeys(sources or SOURCES) if s in pending]

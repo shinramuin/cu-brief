@@ -3,6 +3,8 @@
 import re
 from urllib.parse import unquote, urlsplit
 
+from .archive import VISIBLE_RECORD
+
 DIRECTIVE = re.compile(
     r"\b(?:загрузи(?:те|ть)?|приложи(?:те|ть)?|прикрепи(?:те|ть)?|заполни(?:те|ть)?|"
     r"сдайте|сдай|сдать|сда[её]тся|представьте|подготовь(?:те)?|назови(?:те)?|сохрани(?:те)?|"
@@ -39,8 +41,8 @@ def matching_briefs(archive, course, title):
     channel = unquote(uri.path.rstrip("/").rsplit("/", 1)[-1]).casefold()
     query = " AND ".join('"' + t + '"' for t in tokens)
     rows = archive.db.execute(
-        """SELECT r.* FROM idx JOIN records r ON r.id=idx.rowid
-         WHERE idx MATCH ? AND r.source='time' AND r.kind IN ('attachment','linked attachment')""",
+        f"""SELECT r.* FROM idx JOIN records r ON r.id=idx.rowid
+         WHERE idx MATCH ? AND r.source='time' AND {VISIBLE_RECORD} AND r.kind IN ('attachment','linked attachment')""",
         (query,),
     )
     return [

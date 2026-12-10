@@ -6,7 +6,7 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-from .archive import Scan
+from .archive import Scan, TIME_MEMBER_RECORD
 from .common import Problem, checked, now, reason, session
 from .extract import read_response
 from .sync_modes import known, reuse_extraction
@@ -102,7 +102,7 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
     for row in archive.db.execute(
         f"""SELECT r.scope,r.key,r.channel,r.published,r.body FROM idx
         CROSS JOIN records r ON r.id=idx.rowid WHERE idx MATCH ? AND r.source=?
-        AND r.kind IN ({",".join("?" for _ in kinds)}) AND r.body LIKE ? ORDER BY r.id""",
+        AND {TIME_MEMBER_RECORD} AND r.kind IN ({",".join("?" for _ in kinds)}) AND r.body LIKE ? ORDER BY r.id""",
         (host_phrase, source, *kinds, "%" + PREFIX + "%"),
     ):
         for url, name in links(row["body"]).items():
@@ -244,7 +244,7 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
             counts["saved"] += 1
     if not new_only:
         archive.db.execute(
-            "DELETE FROM records WHERE source=? AND kind=? AND seen!=?",
+            f"DELETE FROM records AS r WHERE source=? AND kind=? AND seen!=? AND {TIME_MEMBER_RECORD}",
             (source, LINK_KIND, scan.tag),
         )
     return counts

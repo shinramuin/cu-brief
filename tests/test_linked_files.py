@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cu_brief.archive import Archive
 from cu_brief.common import Problem
@@ -14,6 +14,7 @@ class LinkedFilesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, Archive(folder) as a:
             self.addCleanup(a.db.close)
             scan = a.start("time")
+            a.db.execute("INSERT INTO channels VALUES ('chat',1)")
             scan.put("chat", "match", "reply", "File", "📎" + DOC.upper())
             scan.put("chat", "decoy", "message", DOC, "static centraluniversity ru")
             scan.put("chat", "elsewhere", "channel", "Chat", DOC)
@@ -37,10 +38,61 @@ class LinkedFilesTest(unittest.TestCase):
                 download(url)
         self.assertEqual(links("Ссылка [PDF](" + DOC + ")."), {DOC: "plan(1).pdf"})
 
+    def test_time_files_respect_current_memberships(self):
+        from cu_brief.retry_files import backfill, retry
+
+        with tempfile.TemporaryDirectory() as folder:
+            a = Archive(folder)
+            try:
+                a.db.executemany(
+                    "INSERT INTO channels VALUES (?,?)", [("mine", 1), ("excluded", 0)]
+                )
+                scan = a.start("time")
+                for scope in ("mine", "excluded"):
+                    scan.put(
+                        scope, "post", "message", "Shared file", PREFIX + scope + ".txt"
+                    )
+                    scan.put(
+                        scope,
+                        "post/file/native",
+                        "attachment",
+                        "Native.txt",
+                        version="1",
+                        coverage="unparsed",
+                    )
+                scan.put(
+                    "excluded",
+                    "old",
+                    "linked attachment",
+                    "Saved earlier",
+                    coverage="text",
+                )
+                with patch(
+                    "cu_brief.linked_files.download", return_value=b"file"
+                ) as linked:
+                    self.assertEqual(sync_links(a, "time")["saved"], 1)
+                    linked.assert_called_once_with(PREFIX + "mine.txt")
+                with patch("cu_brief.retry_files.loader") as loader:
+                    loader.return_value = (
+                        Mock(),
+                        lambda row: (b"native file", "text/plain"),
+                    )
+                    self.assertEqual(backfill(a, ["time"])["time"]["saved"], 1)
+                    self.assertEqual(retry(a, ["time"])["time"]["checked"], 1)
+                    loader.assert_called_once_with("time")
+                self.assertIsNotNone(
+                    a.db.execute(
+                        "SELECT id FROM records WHERE scope='excluded' AND key='old'"
+                    ).fetchone()
+                )
+            finally:
+                a.db.close()
+
     def test_backfill_reconciles_source_relationships_and_resumes(self):
         with tempfile.TemporaryDirectory() as folder, Archive(folder) as a:
             self.addCleanup(a.db.close)
             scan = a.start("time")
+            a.db.executemany("INSERT INTO channels VALUES (?,1)", [("a",), ("b",)])
             url = PREFIX + "z.txt"
             for scope in ("a", "b"):
                 scan.put(

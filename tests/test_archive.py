@@ -243,20 +243,15 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(api.calls[2][1]["before"], "5")
         self.assertTrue(all(full for _, full in out))
 
-    def test_time_directory_keeps_dms_and_public_channels(self):
-        api = FakeApi(
-            [
-                [{"id": "d", "type": "D"}, {"id": "g", "type": "G"}],
-                [{"id": "p", "type": "O"}],
-            ]
+    def test_time_membership_discovery_handles_duplicates_and_archived_channels(self):
+        live = {"id": "p", "type": "O", "name": "course"}
+        dm = {"id": "d", "type": "D", "name": "user__other"}
+        archived = {"id": "x", "type": "P", "name": "old-course", "delete_at": 1}
+        api = FakeApi([[live, dm, archived, live]])
+        self.assertEqual(time.discover(api, "user"), [live, dm])
+        self.assertEqual(
+            api.calls, [("/api/v4/users/user/channels", {"include_deleted": "true"})]
         )
-        with tempfile.TemporaryDirectory() as td:
-            a = Archive(td)
-            try:
-                found = time.discover(api, "user", [{"id": "cu"}], a.start("time"))
-                self.assertEqual({x["id"] for x in found}, {"d", "g", "p"})
-            finally:
-                a.db.close()
 
     def test_lms_course_pagination_and_reported_gap(self):
         api = FakeApi(

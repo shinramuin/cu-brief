@@ -14,46 +14,26 @@ ROOT = "/api/v4"
 PAGE = 200
 
 
-def discover(api, user, teams, scan):
-    channels = {}
-
-    def merge(rows, joined=True):
-        if not isinstance(rows, list):
-            raise Problem("Unexpected channel list")
-        for ch in rows:
-            channels.setdefault(ch["id"], dict(ch, joined=joined))
-
-    try:
-        merge(api.json(f"{ROOT}/users/{user}/channels", include_deleted="true"))
-    except Problem:
-        for team in teams:
-            with scan.guard("memberships/" + team["id"]):
-                merge(
-                    api.json(
-                        f"{ROOT}/users/{user}/teams/{team['id']}/channels",
-                        include_deleted="true",
-                    )
-                )
-        if not teams:
-            raise
-    for team in teams:
-        with scan.guard("directory/" + team["id"]):
-            page, seen = 0, set()
-            while True:
-                rows = api.json(
-                    f"{ROOT}/teams/{team['id']}/channels", page=page, per_page=PAGE
-                )
-                if not rows:
-                    break
-                ids = {c["id"] for c in rows}
-                if not ids - seen:
-                    raise Problem("Public channel directory repeated a page")
-                seen.update(ids)
-                merge(rows, joined=False)
-                if len(rows) < PAGE:
-                    break
-                page += 1
-    return channels.values()
+def discover(api, user):
+    """Use the account's memberships, including chats hidden from the sidebar."""
+    rows = api.json(f"{ROOT}/users/{user}/channels", include_deleted="true")
+    if not isinstance(rows, list) or any(
+        not isinstance(ch, dict)
+        or not isinstance(ch.get("id"), str)
+        or not ch["id"]
+        or not isinstance(ch.get("name"), str)
+        or not ch["name"]
+        or ch.get("type") not in ("O", "P", "D", "G")
+        for ch in rows
+    ):
+        raise Problem("Unexpected Time membership list")
+    return list(
+        {
+            ch["id"]: ch
+            for ch in rows
+            if ch["type"] in ("D", "G") or not ch.get("delete_at")
+        }.values()
+    )
 
 
 def history(api, cid, cursor, *, new_only=False):
@@ -178,7 +158,7 @@ def sync(scan, creds, full=False, only_channels=None):
         team_names = {t["id"]: t["name"] for t in teams}
         author = _authors(api, me)
 
-        channels = discover(api, me["id"], teams, scan)
+        channels = discover(api, me["id"])
         if getattr(scan, "new_only", False):
             # Deliver active conversations first. Older threads can receive new
             # replies, so the activity hint never excludes a channel.
@@ -187,9 +167,10 @@ def sync(scan, creds, full=False, only_channels=None):
             )
         with scan.db:
             scan.db.execute("BEGIN IMMEDIATE")
+            scan.db.execute("UPDATE channels SET joined=0 WHERE joined=1")
             scan.db.executemany(
-                "INSERT OR REPLACE INTO channels VALUES(?,?)",
-                [(c["id"], int(c["joined"])) for c in channels],
+                "INSERT INTO channels VALUES(?,1) ON CONFLICT(id) DO UPDATE SET joined=1",
+                [(c["id"],) for c in channels],
             )
         for ch in channels:
             if only_channels is not None and ch["id"] not in only_channels:

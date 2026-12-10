@@ -4,6 +4,7 @@ from email import policy
 from email.parser import BytesParser
 from functools import lru_cache
 
+from .archive import TIME_MEMBER_RECORD
 from .auth import credentials
 from .common import Api, Problem, TIME, clean
 from .extract import extract, extraction_bytes, read_response
@@ -79,8 +80,8 @@ def loader(source):
 def retry(archive, sources):
     results = {}
     for source in sources:
-        query = """SELECT id,scope,key,parent,title,version,coverage,body FROM records
-                 WHERE source=? AND kind='attachment' AND coverage!='text' ORDER BY id"""
+        query = f"""SELECT id,scope,key,parent,title,version,coverage,body FROM records r
+                 WHERE source=? AND {TIME_MEMBER_RECORD} AND kind='attachment' AND coverage!='text' ORDER BY id"""
         ids = [
             r[0]
             for r in archive.db.execute("SELECT id FROM (" + query + ")", (source,))
@@ -92,7 +93,7 @@ def retry(archive, sources):
         try:
             for rid in ids:
                 row = archive.db.execute(
-                    "SELECT * FROM records WHERE id=? AND source=? AND coverage!='text'",
+                    f"SELECT * FROM records r WHERE id=? AND source=? AND coverage!='text' AND {TIME_MEMBER_RECORD}",
                     (rid, source),
                 ).fetchone()
                 if not row:
@@ -212,8 +213,8 @@ def backfill(archive, sources, limit=None, progress=None):
         ids = [
             r[0]
             for r in archive.db.execute(
-                """SELECT r.id FROM records r LEFT JOIN file_backfill_failures f
-            ON f.record_id=r.id AND f.version=r.version WHERE r.source=? AND r.kind='attachment'
+                f"""SELECT r.id FROM records r LEFT JOIN file_backfill_failures f
+            ON f.record_id=r.id AND f.version=r.version WHERE r.source=? AND {TIME_MEMBER_RECORD} AND r.kind='attachment'
             ORDER BY f.attempted,r.id""",
                 (source,),
             )
@@ -223,7 +224,7 @@ def backfill(archive, sources, limit=None, progress=None):
         try:
             for rid in ids:
                 row = archive.db.execute(
-                    "SELECT id,source,scope,key,version,parent,title,channel FROM records WHERE id=? AND source=? AND kind='attachment'",
+                    f"SELECT id,source,scope,key,version,parent,title,channel FROM records r WHERE id=? AND source=? AND kind='attachment' AND {TIME_MEMBER_RECORD}",
                     (rid, source),
                 ).fetchone()
                 if not row:

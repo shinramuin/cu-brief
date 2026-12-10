@@ -195,6 +195,7 @@ class SyncModesTest(unittest.TestCase):
 
         a = self.archive
         scan = a.start("time")
+        a.db.execute("INSERT INTO channels VALUES ('room',1)")
         scan.put("room", "1", "message", "Clip", PREFIX + "class.mp3")
         with (
             patch("cu_brief.linked_files.download", return_value=b"saved") as fetch,

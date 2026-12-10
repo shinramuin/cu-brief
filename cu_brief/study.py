@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from .archive import VISIBLE_RECORD
 from .common import Problem
 from .submission_evidence import assignment_material, submission_evidence
 
@@ -212,7 +213,7 @@ def file_coverage(archive):
     coverage = {
         r[0]: {"available": 0, "indexed": r[1]}
         for r in archive.db.execute(
-            "SELECT source,count(*) FROM records WHERE kind IN ('attachment','linked attachment') GROUP BY source"
+            f"SELECT source,count(*) FROM records r WHERE {VISIBLE_RECORD} AND kind IN ('attachment','linked attachment') GROUP BY source"
         )
     }
     # Handlog files are discovered from article links before download records exist.
@@ -229,7 +230,8 @@ def file_coverage(archive):
     if not tracked:
         return coverage
     for s, n in archive.db.execute(
-        "SELECT r.source,count(*) FROM file_originals f JOIN records r USING(source,scope,key,version) WHERE r.kind IN ('attachment','linked attachment') GROUP BY r.source"
+        f"""SELECT r.source,count(*) FROM file_originals f JOIN records r USING(source,scope,key,version)
+        WHERE {VISIBLE_RECORD} AND r.kind IN ('attachment','linked attachment') GROUP BY r.source"""
     ):
         coverage[s]["available"] = n
     return coverage
@@ -242,7 +244,7 @@ def originals(archive, term="", source="", offset=0):
     if not any(item["available"] for item in coverage.values()):
         return {"files": [], "total": 0, "offset": offset, "coverage": coverage}
     archive.db.create_function("fold", 1, str.casefold, deterministic=True)
-    where = "r.kind IN ('attachment','linked attachment') AND (?='' OR r.source=?) AND (instr(fold(r.title),fold(?)) OR instr(fold(r.channel),fold(?)) OR ?='')"
+    where = f"{VISIBLE_RECORD} AND r.kind IN ('attachment','linked attachment') AND (?='' OR r.source=?) AND (instr(fold(r.title),fold(?)) OR instr(fold(r.channel),fold(?)) OR ?='')"
     args = (source, source, term, term, term)
     query = (
         " FROM file_originals f JOIN records r USING(source,scope,key,version) WHERE "

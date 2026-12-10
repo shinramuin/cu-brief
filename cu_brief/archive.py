@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS scans(source TEXT,scope TEXT,cursor TEXT,last_full TE
 CREATE TABLE IF NOT EXISTS new_entry_cursors(source TEXT,scope TEXT,cursor TEXT,PRIMARY KEY(source,scope));
 """
 COLUMNS = """r.id,r.source,r.scope,r.kind,r.channel,r.author,r.parent,r.key,r.title,r.url,r.published,r.due,r.state,r.coverage"""
+# Remote bulk file jobs require a known membership. Unknown scopes can still be
+# read locally, for example after an explicit single-thread import.
+TIME_MEMBER_RECORD = "(r.source!='time' OR EXISTS(SELECT 1 FROM channels c WHERE c.id=r.scope AND c.joined=1))"
+VISIBLE_RECORD = "(r.source!='time' OR NOT EXISTS(SELECT 1 FROM channels c WHERE c.id=r.scope AND c.joined=0))"
+VISIBLE_ISSUE = """(i.source!='time' OR NOT EXISTS(SELECT 1 FROM channels c
+    WHERE c.id=substr(i.scope,1,instr(i.scope || '/','/')-1) AND c.joined=0))"""
 
 
 class Archive:
@@ -105,30 +111,35 @@ class Archive:
             ).fetchone()
             status = dict(row) if row else {"result": "never synced", "success": ""}
             status["completed_scopes"] = self.db.execute(
-                "SELECT COUNT(*) FROM scans WHERE source=?", (src,)
+                f"""SELECT COUNT(*) FROM scans r WHERE r.source=?
+                AND {TIME_MEMBER_RECORD}""",
+                (src,),
             ).fetchone()[0]
             if src == "time":
                 status["discovered_channels"] = self.db.execute(
-                    "SELECT COUNT(*) FROM channels"
+                    "SELECT COUNT(*) FROM channels WHERE joined=1"
                 ).fetchone()[0]
             status["records"] = self.db.execute(
-                "SELECT count(*) FROM records WHERE source=?", (src,)
+                f"SELECT count(*) FROM records r WHERE r.source=? AND {VISIBLE_RECORD}",
+                (src,),
             ).fetchone()[0]
             status["files_needing_extraction"] = self.db.execute(
-                "SELECT count(*) FROM records WHERE source=? AND coverage NOT IN ('text','directory')",
+                f"""SELECT count(*) FROM records r WHERE r.source=? AND {VISIBLE_RECORD}
+                    AND r.coverage NOT IN ('text','directory')""",
                 (src,),
             ).fetchone()[0]
             status["issues"] = [
                 dict(r)
                 for r in self.db.execute(
-                    "SELECT scope,detail FROM issues WHERE source=?", (src,)
+                    f"SELECT i.scope,i.detail FROM issues i WHERE i.source=? AND {VISIBLE_ISSUE}",
+                    (src,),
                 )
             ]
             output[src] = status
         return output
 
     def search(self, query="", source="", channel="", offset=0, limit=30):
-        conditions, args = [], []
+        conditions, args = [VISIBLE_RECORD], []
         table = "records r"
         sort = "r.published DESC,r.id"
         if query.strip():
@@ -348,7 +359,8 @@ class Scan:
             self.problem_count
             if self.new_only
             else self.db.execute(
-                "SELECT count(*) FROM issues WHERE source=?", (self.source,)
+                f"SELECT count(*) FROM issues i WHERE i.source=? AND {VISIBLE_ISSUE}",
+                (self.source,),
             ).fetchone()[0]
         )
         self.db.execute(

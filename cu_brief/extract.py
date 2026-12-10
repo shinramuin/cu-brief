@@ -409,8 +409,10 @@ def extraction_state(content, mime):
 
 def parse_deferred(archive, source, profile, on_record):
     """Upgrade intentionally deferred originals locally, without changing history cursors."""
+    from .archive import VISIBLE_RECORD
+
     ids = archive.db.execute(
-        """SELECT id FROM records WHERE source=? AND coverage NOT IN ('text','directory')
+        f"""SELECT id FROM records r WHERE source=? AND {VISIBLE_RECORD} AND coverage NOT IN ('text','directory')
            AND coverage='deferred' ORDER BY id""",
         (source,),
     ).fetchall()

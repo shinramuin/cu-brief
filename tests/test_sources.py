@@ -4,6 +4,8 @@ from contextlib import nullcontext
 from unittest.mock import patch, Mock, MagicMock
 
 from cu_brief.archive import Archive
+from cu_brief.cli import sync
+from cu_brief.common import Problem
 from cu_brief.sources import lms, time, yandex
 
 
@@ -78,6 +80,94 @@ class ConnectorTests(unittest.TestCase):
         self.assertIn("themes/3/longreads/4", task["url"])
         self.assertEqual(self.archive.related(task["id"])[0]["kind"], "comment")
         self.assertEqual(self.archive.search("Vector space")[0]["kind"], "material")
+
+    def test_time_default_reads_joined_channels_and_all_personal_chats(self):
+        names = {
+            "class": ("O", "class"),
+            "private": ("P", "private"),
+            "hidden-dm": ("D", "me__student"),
+            "muted-group": ("G", "study-group"),
+            "archived": ("O", "archived"),
+            "directory": ("O", "directory"),
+        }
+        channels = {
+            key: {"id": key, "type": kind, "name": name, "team_id": "team"}
+            for key, (kind, name) in names.items()
+        }
+        channels["archived"]["delete_at"] = 1
+        members = [c for key, c in channels.items() if key != "directory"]
+        routes = {
+            "/users/me": {"id": "me", "username": "student"},
+            "/users/student": {"username": "classmate"},
+            "/users/me/teams": [{"id": "team", "name": "cu"}],
+            "/users/me/channels": members,
+            "/teams/team/channels": [channels["directory"]],
+        }
+        for cid in channels:
+            routes[f"/channels/{cid}/posts"] = lambda params, key=cid: (
+                {"posts": {}, "order": []}
+                if params.get("before")
+                else {"posts": {"p": {"message": f"Reference {key}"}}, "order": ["p"]}
+            )
+        db = self.archive.db
+        db.execute("INSERT INTO channels VALUES ('directory', 0)")
+        old = self.archive.start("time")
+        old.put("directory", "old", "message", "Reference directory archive")
+        api = Router(time.TIME, {time.ROOT + k: v for k, v in routes.items()})
+        with patch.object(time, "Api", return_value=api):
+            scan = self.archive.start("time", new_only=True)
+            time.sync(scan, {})
+            self.assertTrue(scan.finish())
+            self.assertNotIn(
+                (time.ROOT + "/teams/team/channels", {"page": 0, "per_page": 200}),
+                api.requests,
+            )
+            allowed = {"class", "private", "hidden-dm", "muted-group"}
+            paths = [path for path, _ in api.requests if path.endswith("/posts")]
+            self.assertEqual({path.split("/")[-2] for path in paths}, allowed)
+            self.assertEqual(
+                {r["scope"] for r in self.archive.search("Reference")}, allowed
+            )
+            self.assertEqual(self.archive.status()["time"]["discovered_channels"], 4)
+
+            members[:] = [c for c in members if c["id"] != "class"]
+            scan = self.archive.start("time", new_only=True)
+            time.sync(scan, {})
+            self.assertTrue(scan.finish())
+            self.assertEqual(
+                {r["scope"] for r in self.archive.search("Reference")},
+                allowed - {"class"},
+            )
+            rid = db.execute(
+                "SELECT id FROM records WHERE scope='class' AND kind='message'"
+            ).fetchone()[0]
+            self.assertIsNotNone(self.archive.read(rid))
+
+    def test_time_membership_failure_keeps_previous_scope_without_reading_history(self):
+        def missing_membership(_params):
+            raise Problem("Time membership unavailable")
+
+        api = Router(
+            time.TIME,
+            {
+                "/api/v4/users/me": {"id": "me", "username": "student"},
+                "/api/v4/users/me/teams": [{"id": "team", "name": "cu"}],
+                "/api/v4/users/me/channels": missing_membership,
+            },
+        )
+        db = self.archive.db
+        db.execute("INSERT INTO channels VALUES ('previous',1)")
+        progress = []
+        with (
+            patch("cu_brief.cli.credentials", return_value={}),
+            patch("cu_brief.cli.collect_links") as files,
+            patch.object(time, "Api", return_value=api),
+        ):
+            self.assertFalse(sync(self.archive, ["time"], progress=progress.append))
+            files.assert_not_called()
+        self.assertEqual(api.requests[-1][0], "/api/v4/users/me/channels")
+        self.assertEqual(self.archive.status()["time"]["discovered_channels"], 1)
+        self.assertEqual(progress[-1]["stage"], "failed")
 
     def test_time_full_read_includes_thread_file_and_edit(self):
         root = {
