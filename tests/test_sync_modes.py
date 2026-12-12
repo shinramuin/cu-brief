@@ -233,7 +233,7 @@ class SyncModesTest(unittest.TestCase):
         scan.finish()
         previous = tuple(self.archive.db.execute("SELECT * FROM runs").fetchone())
         with (
-            patch("cu_brief.cli.credentials", side_effect=AssertionError("network")),
+            patch("cu_brief.jobs.credentials", side_effect=AssertionError("network")),
             patch(
                 "cu_brief.extract.transcribe", return_value="oral instructions"
             ) as talk,

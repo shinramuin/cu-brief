@@ -7,10 +7,10 @@ from urllib.parse import quote
 
 from requests import RequestException
 
-from ..sync_modes import known
 from ..archive import Scan
-from ..common import Api, Problem, TIME, reason, render, stamp
+from ..common import TIME, Api, Problem, reason, render, stamp
 from ..extract import attachment
+from ..sync_modes import known
 
 ROOT = "/api/v4"
 PAGE = 200

@@ -8,15 +8,15 @@ import sqlite3
 import subprocess
 import uuid
 from contextlib import closing, contextmanager
-from email.headerregistry import Address
 from email.errors import HeaderParseError
+from email.headerregistry import Address
 from pathlib import Path
 
 from requests.adapters import HTTPAdapter
 
 from .archive import Archive, home
 from .auth import credentials
-from .common import Api, Problem, TIME
+from .common import TIME, Api, Problem
 
 CHANNEL_ID = re.compile(r"[a-z0-9]{26}")
 # Keep recipient lines and the exact message legible in the confirmation window.
@@ -304,7 +304,7 @@ def review(key):
     if status == "pending" and draft["source"] == "time":
         try:
             preview = time_preview(draft)
-        except Exception:
+        except Exception:  # noqa: BLE001 - disable sending on any failed identity check
             status = "offline"
     elif status == "pending":
         status = "unavailable"
@@ -333,7 +333,7 @@ def review(key):
     except Rejected:
         transition(claimed, "rejected")
         return {"status": "rejected"}
-    except Exception:
+    except Exception:  # noqa: BLE001 - delivery is uncertain, never auto-retry
         transition(claimed, "unconfirmed")
         return {"status": "unconfirmed"}
     transition(claimed, "sent", receipt)

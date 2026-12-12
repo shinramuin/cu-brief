@@ -6,17 +6,18 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-from .archive import Scan, TIME_MEMBER_RECORD
-from .common import Problem, checked, now, reason, session
-from .extract import read_response
-from .sync_modes import known, reuse_extraction
-from .handlog_files import native_text
+from .archive import TIME_MEMBER_RECORD, Scan
+from .common import Problem, now, reason
+from .extract import extraction_bytes, native_text
+from .file_io import download_file
 from .library import original_path, save_original
+from .sync_modes import known, reuse_extraction
 
 HOST = "static.centraluniversity.ru"
 PREFIX = "https://" + HOST + "/"
 URLS = re.compile(
-    r"""(?<![\w/=?&%])https://static\.centraluniversity\.ru/[^\s<>"'\[\]{}|]+""", re.I
+    r"""(?<![\w/=?&%])https://static\.centraluniversity\.ru/[^\s<>"'\[\]{}|]+""",
+    re.IGNORECASE,
 )
 KINDS = {
     "time": ("message", "reply"),
@@ -31,9 +32,34 @@ KINDS = {
         "theme",
     ),
 }
-EXTENSIONS = set(
-    "pdf doc docx ppt pptx xls xlsx odt ods odp rtf txt csv tsv md ipynb zip png jpg jpeg webp gif svg mp3 mp4 webm".split()
-)
+EXTENSIONS = {
+    "pdf",
+    "doc",
+    "docx",
+    "ppt",
+    "pptx",
+    "xls",
+    "xlsx",
+    "odt",
+    "ods",
+    "odp",
+    "rtf",
+    "txt",
+    "csv",
+    "tsv",
+    "md",
+    "ipynb",
+    "zip",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+    "svg",
+    "mp3",
+    "mp4",
+    "webm",
+}
 LINK_KIND = "linked attachment"
 
 
@@ -70,22 +96,7 @@ def links(body):
 def download(url):
     if not allowed(url):
         raise Problem("Unexpected university file URL")
-    with (
-        session() as client,
-        client.get(
-            url, stream=True, allow_redirects=False, timeout=(10, 40)
-        ) as response,
-    ):
-        checked(response)
-        mime = response.headers.get("Content-Type", "").partition(";")[0].lower()
-        if mime in ("text/html", "application/xhtml+xml"):
-            raise Problem("University returned an HTML page for a file")
-        data = read_response(response)
-        if not data or data[:512].lstrip().lower().startswith(
-            (b"<!doctype html", b"<html")
-        ):
-            raise Problem("University returned an empty file or an HTML page")
-        return data
+    return download_file(url, "University")
 
 
 def sync_links(archive, source, limit=None, *, content=None, new_only=False):
@@ -117,13 +128,13 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
                     name,
                 )
             )
-    counts = dict(
-        discovered=sum(map(len, refs.values())),
-        saved=0,
-        existing=0,
-        failed=0,
-        pending=0,
-    )
+    counts = {
+        "discovered": sum(map(len, refs.values())),
+        "saved": 0,
+        "existing": 0,
+        "failed": 0,
+        "pending": 0,
+    }
     failures = dict(
         archive.db.execute(
             "SELECT url,max(state) FROM records WHERE source=? AND kind=? AND coverage='unavailable' GROUP BY url",
@@ -195,8 +206,8 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
             continue
         attempts += 1
         try:
-            data = path.read_bytes() if path else download(url)
-        except Exception as exc:
+            data = extraction_bytes(path) if path else download(url)
+        except (OSError, Problem, ValueError) as exc:
             detail = reason(exc)
             for scope, key, parent, channel, published, name in pending:
                 scan.put(

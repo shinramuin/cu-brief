@@ -16,12 +16,12 @@ def _instant(value):
 
 
 def _value(body, name):
-    match = re.search(r"^" + re.escape(name) + r": (.+)$", body, re.M)
+    match = re.search(r"^" + re.escape(name) + r": (.+)$", body, re.MULTILINE)
     return match[1].strip() if match else None
 
 
 def _entity(body, name):
-    match = re.search(r"^" + name + r": id: (\d+)$", body, re.M)
+    match = re.search(r"^" + name + r": id: (\d+)$", body, re.MULTILINE)
     return match[1] if match else None
 
 
@@ -45,7 +45,7 @@ def _linked_messages(archive, task_id, course_id, lesson_id):
             if re.search(
                 r"^(?:taskId: \d+|viewType: exercise\w+|type: (?:coding|quiz))$",
                 r["body"],
-                re.M,
+                re.MULTILINE,
             )
         ]
         if len(exercises) == 1 and _value(exercises[0]["body"], "taskId") == task_id:
@@ -142,7 +142,7 @@ def submission_evidence(archive, assignment_row):
     )
     uploaded = []
     for text, is_solution in ((exercise, False), (solution, True)):
-        for path in dict.fromkeys(re.findall(r"^filename: (.+)$", text, re.M)):
+        for path in dict.fromkeys(re.findall(r"^filename: (.+)$", text, re.MULTILINE)):
             digest = hashlib.sha256(path.encode()).hexdigest()[:32]
             record = attachments.get("task/file/" + digest)
             if is_solution:
@@ -157,7 +157,7 @@ def submission_evidence(archive, assignment_row):
     evidence = bool(
         submitted_at
         or uploaded
-        or re.search(r"^(?:evaluatedAttemptId|solutionUrl): \S", solution, re.M)
+        or re.search(r"^(?:evaluatedAttemptId|solutionUrl): \S", solution, re.MULTILINE)
     )
     return {
         "submitted_at": submitted_at,

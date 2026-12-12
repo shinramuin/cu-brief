@@ -8,4 +8,5 @@ pkgs.mkShell {
   UV_PYTHON = "${pkgs.python3}/bin/python3";
   UV_PYTHON_DOWNLOADS = "never";
   CU_CHROME = "${pkgs.chromium}/bin/chromium";
+  PLAYWRIGHT_NODEJS_PATH = "${pkgs.nodejs}/bin/node";
 }

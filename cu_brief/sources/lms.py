@@ -1,12 +1,12 @@
 """Read the CU LMS course tree, student work, files, timetable and performance."""
 
-from contextlib import contextmanager
 import hashlib
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
-from ..sync_modes import known, pending_downloads
-from ..common import Api, LMS_HOSTS, Problem, checked, render, session
+from ..common import LMS_HOSTS, Api, Problem, checked, render, session
 from ..extract import attachment
+from ..sync_modes import known, pending_downloads
 
 ROOT = "/api/micro-lms"
 
@@ -201,7 +201,7 @@ def collect_work(scan, api, task_links):
             previous = scan.problem_count
             task, d = tasks.get(taskid, {}), deadlines.get(taskid, {})
 
-            def entity(key):
+            def entity(key, task=task, d=d):
                 return task.get(key) or d.get(key) or {}
 
             course, exercise, lesson = (

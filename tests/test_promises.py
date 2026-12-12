@@ -2,7 +2,7 @@ import tempfile
 import unittest
 
 from cu_brief.archive import Archive, Scan
-from cu_brief.promises import promise_text, promises, promise_evidence
+from cu_brief.promises import promise_evidence, promise_text, promises
 
 
 class PromiseTest(unittest.TestCase):

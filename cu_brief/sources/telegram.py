@@ -3,29 +3,30 @@
 import asyncio
 import getpass
 
+from python_socks import parse_proxy_url
 from telethon import TelegramClient, errors, utils
 from telethon.sessions import StringSession
-from python_socks import parse_proxy_url
 
-from ..sync_modes import known
 from ..auth import save
 from ..common import PROXY, Problem, render
-from ..extract import attachment, max_bytes
+from ..extract import attachment
+from ..file_io import max_bytes
 from ..library import original_path
+from ..sync_modes import known
 
 
 def client(data):
     proxy = parse_proxy_url(PROXY.replace("socks5h:", "socks5:")) if PROXY else None
     if proxy:
         kind, host, port, user, password = proxy
-        proxy = dict(
-            proxy_type=kind,
-            addr=host,
-            port=port,
-            username=user,
-            password=password,
-            rdns=True,
-        )
+        proxy = {
+            "proxy_type": kind,
+            "addr": host,
+            "port": port,
+            "username": user,
+            "password": password,
+            "rdns": True,
+        }
     return TelegramClient(
         StringSession(data.get("session", "")),
         int(data["api_id"]),
@@ -179,7 +180,7 @@ async def store_message(scan, scope, channel, app, m, url, parent=""):
                     parent=key,
                     mime=file.mime_type or "",
                 )
-            except Exception as exc:
+            except (OSError, errors.RPCError, Problem, ValueError) as exc:
                 detail = reason(exc)
                 scan.issue(f"{scope}/file/{filekey}", detail)
                 if scan.cached(scope, filekey, version):

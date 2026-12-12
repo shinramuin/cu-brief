@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from contextlib import closing
 
-from cu_brief.archive import Archive, Scan
 from cu_brief import study
+from cu_brief.archive import Archive, Scan
 
 
 class StudyTest(unittest.TestCase):

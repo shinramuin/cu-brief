@@ -97,7 +97,7 @@ class LibraryTest(unittest.TestCase):
                 version,
                 "../../sample.xyz",
                 "",
-                lambda: data,
+                lambda data=data: data,
                 channel="Course/1",
             )
         paths = [
@@ -237,6 +237,7 @@ class LibraryTest(unittest.TestCase):
 
     def test_telegram_client_lifecycle_stays_in_one_loop(self):
         import asyncio
+
         from cu_brief.retry_files import _telegram_reader
 
         loops = []
@@ -262,12 +263,13 @@ class LibraryTest(unittest.TestCase):
             patch("cu_brief.retry_files.credentials", return_value={}),
             patch("cu_brief.sources.telegram.client", Client),
         ):
-            close, fetch = _telegram_reader()
+            close, _fetch = _telegram_reader()
             close()
         self.assertEqual(len(set(loops)), 1)
 
     def test_mail_auth_redirect_requests_reconnect_without_following_it(self):
         from unittest.mock import MagicMock
+
         from cu_brief.common import Problem
         from cu_brief.yandex_web import page
 
@@ -282,8 +284,9 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(api.http.get.call_count, 1)
 
     def test_streamed_original_larger_than_extraction_budget_remains_available(self):
-        from cu_brief.library import original_path
         from contextlib import nullcontext
+
+        from cu_brief.library import original_path
 
         response = Mock(headers={"Content-Length": "6"})
         response.iter_content.return_value = iter([b"abc", b"def"])
@@ -320,8 +323,9 @@ class LibraryTest(unittest.TestCase):
 
     def test_incomplete_stream_never_publishes_files(self):
         from contextlib import nullcontext
+
         from cu_brief.common import Problem
-        from cu_brief.library import save_original, original_path
+        from cu_brief.library import original_path, save_original
 
         response = Mock(headers={"Content-Length": "8"})
         response.iter_content.return_value = iter([b"abc"])
@@ -336,6 +340,7 @@ class LibraryTest(unittest.TestCase):
 
     def test_size_cap_and_reserve_apply_during_unknown_length_stream(self):
         from contextlib import nullcontext
+
         from cu_brief.library import DiskReserve, save_original
 
         response = Mock(headers={})
@@ -367,6 +372,7 @@ class LibraryTest(unittest.TestCase):
 
     def test_partial_http_response_cannot_be_published_as_the_whole_original(self):
         from contextlib import nullcontext
+
         from cu_brief.common import Problem
         from cu_brief.library import save_original
 

@@ -81,6 +81,7 @@ def authorized(source, creds, *, pull=False):
 
 def bootstrap(api):
     import json
+
     from bs4 import BeautifulSoup
 
     documents = []

@@ -6,7 +6,7 @@ from urllib.parse import urljoin
 from requests import Timeout
 
 from ..common import Problem, checked, safe_url, session
-from .handlog import ARTICLE, READER, SEED, Entry
+from .handlog_model import ARTICLE, READER, SEED, Entry
 
 
 def search_page(page):

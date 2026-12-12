@@ -257,8 +257,6 @@ impl App {
         }
         p.save(&path).map_err(|e| e.to_string())?;
         self.saved = p;
-        self.lang = self.saved.language;
-        self.sync_options = self.saved.sync;
         self.unreadable = false;
         Ok(())
     }
@@ -426,7 +424,9 @@ impl App {
                     self.show_past = self.saved.dashboard.past
                 }
                 self.editor.report(
-                    self.lang.t("Настройки сохранены.", "Preferences saved."),
+                    self.saved
+                        .language
+                        .t("Настройки сохранены.", "Preferences saved."),
                     false,
                 );
                 if zone_changed {

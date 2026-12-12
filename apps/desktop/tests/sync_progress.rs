@@ -77,8 +77,60 @@ fn saved_files_runs_offline_and_accepts_an_empty_queue() {
             "all"
         ]
     );
-    let mut run = SyncRun::default();
+    let mut run = SyncRun {
+        history: options.history,
+        ..SyncRun::default()
+    };
     run.apply(serde_json::from_str(r#"{"sources":[]}"#).unwrap());
     run.finish(Ok(()));
     assert!(matches!(run.result, Some(Ok(()))));
+}
+
+#[test]
+fn repeated_or_late_reports_cannot_erase_a_failure() {
+    let mut run = SyncRun::default();
+    for line in [
+        r#"{"sources":["time","time"]}"#,
+        r#"{"source":"time","stage":"reading","records":65}"#,
+        r#"{"source":"time","stage":"failed","records":0}"#,
+        r#"{"sources":["lms"]}"#,
+        r#"{"source":"time","stage":"done","records":3}"#,
+    ] {
+        run.apply(serde_json::from_str(line).unwrap());
+    }
+    run.finish(Ok(()));
+    assert_eq!(run.sources.len(), 1);
+    assert_eq!(run.counts().failed, 1);
+    assert_eq!(run.get("time").unwrap().records, 65);
+    assert!(matches!(run.result, Some(Err(_))));
+    run.finish(Ok(()));
+    assert!(matches!(run.result, Some(Err(_))));
+}
+
+#[test]
+fn empty_source_plan_is_distinct_from_an_empty_offline_queue() {
+    use cu_brief_desktop::sync_progress::History;
+    let mut online = SyncRun::default();
+    online.apply(serde_json::from_str(r#"{"sources":[]}"#).unwrap());
+    online.finish(Ok(()));
+    assert!(matches!(online.result, Some(Err(_))));
+
+    let mut offline = SyncRun {
+        history: History::Saved,
+        ..SyncRun::default()
+    };
+    offline.apply(serde_json::from_str(r#"{"sources":[]}"#).unwrap());
+    offline.finish(Err("Local file error".into()));
+    assert_eq!(offline.result, Some(Err("Local file error".into())));
+}
+
+#[test]
+fn completion_freezes_progress_even_if_later_events_arrive() {
+    let mut run = SyncRun::default();
+    run.apply(serde_json::from_str(r#"{"sources":["mail"]}"#).unwrap());
+    run.apply(serde_json::from_str(r#"{"source":"mail","stage":"reading","records":2}"#).unwrap());
+    run.finish(Err("interrupted".into()));
+    run.apply(serde_json::from_str(r#"{"source":"mail","stage":"done","records":9}"#).unwrap());
+    assert_eq!(run.get("mail").unwrap().phase, Phase::Interrupted);
+    assert_eq!(run.get("mail").unwrap().records, 2);
 }

@@ -24,9 +24,28 @@ PROSE = {
 }
 # Only document and media formats are opened directly. Scripts and unknown file
 # types can still be located in the user's file manager.
-VIEWABLE = set(
-    ".pdf .txt .md .csv .ipynb .docx .xlsx .pptx .odt .ods .odp .png .jpg .jpeg .webp .gif .mp3 .wav .mp4 .webm".split()
-)
+VIEWABLE = {
+    ".pdf",
+    ".txt",
+    ".md",
+    ".csv",
+    ".ipynb",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".odt",
+    ".ods",
+    ".odp",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".mp3",
+    ".wav",
+    ".mp4",
+    ".webm",
+}
 
 
 def prose(body, names, *, ical=False):
@@ -213,11 +232,11 @@ def entry_details(archive, record_id):
             if value := data.get(field) or material_fields.get(field):
                 facts[field] = value
         score = re.search(
-            r"^score: ([^\n]+)", instructions.partition("\nexercise:")[0], re.M
+            r"^score: ([^\n]+)", instructions.partition("\nexercise:")[0], re.MULTILINE
         )
         if score:
             facts["score"] = score[1]
-        theme = re.search(r"^theme: id: \d+\nname: ([^\n]+)", body, re.M)
+        theme = re.search(r"^theme: id: \d+\nname: ([^\n]+)", body, re.MULTILINE)
         if theme:
             facts["theme"] = theme[1]
         for c in archive.db.execute(

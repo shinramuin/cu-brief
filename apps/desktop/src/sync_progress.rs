@@ -123,6 +123,7 @@ pub struct SourceProgress {
 }
 
 pub struct SyncRun {
+    pub history: History,
     pub sources: Vec<SourceProgress>,
     pub result: Option<Result<(), String>>,
     pub started: Instant,
@@ -132,6 +133,7 @@ pub struct SyncRun {
 impl Default for SyncRun {
     fn default() -> Self {
         Self {
+            history: History::default(),
             sources: Vec::new(),
             result: None,
             started: Instant::now(),
@@ -195,11 +197,19 @@ impl SyncRun {
     }
 
     pub fn apply(&mut self, event: ProgressEvent) {
+        if self.result.is_some() {
+            return;
+        }
         match event {
             ProgressEvent::Plan { sources } => {
+                if self.planned {
+                    return;
+                }
                 self.planned = true;
+                let mut seen = std::collections::HashSet::new();
                 self.sources = sources
                     .into_iter()
+                    .filter(|key| seen.insert(key.clone()))
                     .map(|key| SourceProgress {
                         key,
                         phase: Phase::Queued,
@@ -213,21 +223,30 @@ impl SyncRun {
                 records,
             } => {
                 if let Some(item) = self.sources.iter_mut().find(|s| s.key == source) {
-                    item.phase = stage;
-                    item.records = records;
+                    if !item.phase.terminal() {
+                        item.phase = stage;
+                        item.records = item.records.max(records);
+                    }
                 }
             }
         }
     }
 
     pub fn finish(&mut self, result: Result<(), String>) {
+        if self.result.is_some() {
+            return;
+        }
         let missing = self.sources.is_empty() || self.completed() < self.sources.len();
         self.result = Some(if self.planned && self.sources.is_empty() {
-            result.map_err(|_| {
-                "Нет подключённых источников. Открой «Источники» и войди через ЦУ.".into()
-            })
+            if self.history == History::Saved {
+                result
+            } else {
+                Err("Нет подключённых источников. Открой «Источники» и войди через ЦУ.".into())
+            }
         } else if missing && result.is_ok() {
             Err("Загрузчик завершился без полного отчёта.".into())
+        } else if result.is_ok() && self.counts().updated != self.sources.len() {
+            Err("Не все источники обновлены.".into())
         } else {
             result
         });

@@ -183,11 +183,13 @@ class DraftTest(unittest.TestCase):
         with patch.object(
             drafts, "time_account", return_value=nullcontext(MagicMock())
         ) as account:
-            with patch.object(
-                drafts, "live_destination", return_value={"sender": "another user"}
+            with (
+                patch.object(
+                    drafts, "live_destination", return_value={"sender": "another user"}
+                ),
+                self.assertRaises(drafts.BeforeSend),
             ):
-                with self.assertRaises(drafts.BeforeSend):
-                    drafts.post_time(draft, {"sender": "reviewed user"})
+                drafts.post_time(draft, {"sender": "reviewed user"})
             account.return_value.enter_result.http.post.assert_not_called()
 
         def tamper(_):

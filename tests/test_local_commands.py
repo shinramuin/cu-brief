@@ -36,12 +36,14 @@ class LocalCommandTest(unittest.TestCase):
                 previous = Path(directory, "investigation.md")
                 previous.write_text("previous report")
                 args = argparse.Namespace(source=["lms"], full=False, days=7)
-                with patch.object(cli, "sync", return_value=False) as sync:
-                    with patch(
+                with (
+                    patch.object(cli, "sync", return_value=False) as sync,
+                    patch(
                         "subprocess.Popen",
                         side_effect=AssertionError("unexpected child"),
-                    ):
-                        self.assertFalse(cli.job(archive, args))
+                    ),
+                ):
+                    self.assertFalse(cli.job(archive, args))
                 sync.assert_called_once_with(archive, ["lms"], False)
                 self.assertTrue(Path(directory, "brief.md").read_text().strip())
                 self.assertEqual(previous.read_text(), "previous report")

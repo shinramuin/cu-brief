@@ -8,10 +8,11 @@ from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 
-from ..sync_modes import known, pending_downloads
 from ..common import Api, Problem, render
-from ..extract import attachment, read_response
+from ..extract import attachment
+from ..file_io import read_response
 from ..library import original_path
+from ..sync_modes import known, pending_downloads
 from ..yandex_web import BASE, bootstrap, model
 
 

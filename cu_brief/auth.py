@@ -6,7 +6,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from .common import PROXY, Api, LMS_HOSTS, Problem, SOURCES, TIME
+from .common import LMS_HOSTS, PROXY, SOURCES, TIME, Api, Problem
 
 
 def collection():
@@ -15,7 +15,7 @@ def collection():
     try:
         bus = secretstorage.dbus_init()
         return secretstorage.get_default_collection(bus)
-    except Exception:
+    except Exception:  # noqa: BLE001 - hide platform keyring error details
         raise Problem(
             "Desktop keyring unavailable. Run in your signed-in GNOME session"
         ) from None
@@ -28,14 +28,20 @@ class MissingCredentials(Problem):
 def configured_sources():
     if sys.platform in ("win32", "darwin"):
         from . import native_store
+
         return [s for s in SOURCES if native_store.has(s)]
     coll = collection()
-    return [s for s in SOURCES if next(iter(coll.search_items({"application": "cu-brief", "source": s})), None)]
+    return [
+        s
+        for s in SOURCES
+        if next(iter(coll.search_items({"application": "cu-brief", "source": s})), None)
+    ]
 
 
 def credentials(source):
     if sys.platform in ("win32", "darwin"):
         from . import native_store
+
         data = native_store.read(source)
         if data is None:
             raise MissingCredentials(f"Account setup needed: cu-brief connect {source}")
@@ -52,6 +58,7 @@ def credentials(source):
 def save(source, data):
     if sys.platform in ("win32", "darwin"):
         from . import native_store
+
         native_store.write(source, data)
         return
     coll = collection()
@@ -80,7 +87,9 @@ def verify_session(source, data, *, pull=False):
             result = api.json("/api/v4/users/me")
             if not isinstance(result, dict) or not result.get("id"):
                 raise Problem("Unexpected Time identity response")
-            if pull and not isinstance(api.json(f"/api/v4/users/{result['id']}/channels"), list):
+            if pull and not isinstance(
+                api.json(f"/api/v4/users/{result['id']}/channels"), list
+            ):
                 raise Problem("Unexpected Time channel list")
         else:
             from .sources.lms import rows
@@ -94,7 +103,7 @@ def verify_session(source, data, *, pull=False):
                 if not isinstance(user, dict) or not any(
                     user.get(k) for k in ("id", "studentId", "userId")
                 ):
-                    raise Problem("Unexpected LMS identity response")
+                    raise Problem("Unexpected LMS identity response") from None
         return True
     finally:
         api.http.close()
@@ -121,11 +130,13 @@ def account_status():
             if "keyring" in message:
                 return "keyring"
             return "unavailable"
-        except Exception:
+        except Exception:  # noqa: BLE001 - isolate independent account probes
             return "unavailable"
 
     with ThreadPoolExecutor(max_workers=len(ACCOUNT_SERVICES)) as pool:
-        return dict(zip(ACCOUNT_SERVICES, pool.map(check, ACCOUNT_SERVICES)))
+        return dict(
+            zip(ACCOUNT_SERVICES, pool.map(check, ACCOUNT_SERVICES), strict=True)
+        )
 
 
 def university(source):
@@ -141,13 +152,16 @@ def university(source):
         except MissingCredentials:
             pending.append(current)
             continue
-        if current == "yandex" and "cookie" not in stored:
-            if "feeds" in stored or ("username" in stored and "password" in stored):
-                print(
-                    "Keeping the configured Calendar feed or CalDAV connection.",
-                    flush=True,
-                )
-                continue
+        if (
+            current == "yandex"
+            and "cookie" not in stored
+            and ("feeds" in stored or ("username" in stored and "password" in stored))
+        ):
+            print(
+                "Keeping the configured Calendar feed or CalDAV connection.",
+                flush=True,
+            )
+            continue
         try:
             valid = verify_session(current, stored)
         except Problem as exc:
@@ -165,20 +179,34 @@ def university(source):
 
 def _browser_signin(sources):
     import subprocess
-    from pathlib import Path
+
     import playwright
 
     driver = Path(playwright.__file__).parent / "driver"
     package = driver / "package"
-    node = driver / ("node.exe" if os.name == "nt" else "node")
-    if not node.is_file():
-        node = shutil.which("node")
-    chrome = os.getenv("CU_CHROME") or shutil.which("google-chrome") or shutil.which("chromium")
+    node = os.getenv("PLAYWRIGHT_NODEJS_PATH")
+    if not node:
+        bundled = driver / ("node.exe" if os.name == "nt" else "node")
+        node = str(bundled) if bundled.is_file() else shutil.which("node")
+    chrome = (
+        os.getenv("CU_CHROME")
+        or shutil.which("google-chrome")
+        or shutil.which("chromium")
+    )
     if not chrome:
-        candidates = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
+        candidates = [
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        ]
         if os.name == "nt":
-            candidates = [Path(os.environ[key]) / sub for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA") if key in os.environ
-                          for sub in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")]
+            candidates = [
+                Path(os.environ[key]) / sub
+                for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+                if key in os.environ
+                for sub in (
+                    "Google/Chrome/Application/chrome.exe",
+                    "Microsoft/Edge/Application/msedge.exe",
+                )
+            ]
         chrome = next((str(path) for path in candidates if path.is_file()), "")
     if not node:
         raise Problem("Browser sign-in needs the Playwright Node runtime or Node.js")
@@ -207,7 +235,7 @@ def _browser_signin(sources):
                 raise Problem("Unexpected browser sign-in source")
             try:
                 valid = verify_session(current, message["data"])
-            except Exception:
+            except (OSError, ValueError, Problem):
                 valid = False
             if valid:
                 save(current, message["data"])
@@ -239,6 +267,7 @@ def connect(source):
         university(source)
     elif source == "telegram":
         import asyncio
+
         from .sources.telegram import authorize
 
         asyncio.run(authorize())

@@ -7,12 +7,11 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from . import promises as commitments
 from .archive import VISIBLE_RECORD
 from .common import Problem
-from .submission_evidence import assignment_material, submission_evidence
-
-from . import promises as commitments
 from .readiness import deliverable, instructions, matching_briefs
+from .submission_evidence import assignment_material, submission_evidence
 
 BASE_FIELDS = "id,title,channel,due,state"
 
@@ -61,14 +60,14 @@ def _item(row, text):
 
 
 def _numeric_field(row, name):
-    m = re.search(r"^" + name + r": id: (\d+)$", row["body"], re.M)
+    m = re.search(r"^" + name + r": id: (\d+)$", row["body"], re.MULTILINE)
     return m[1] if m else None
 
 
 def _prepared_files(title):
     # Only match a distinctive exact assignment title in the user's coursework.
     stem = re.sub(
-        r"^(?:Кейс|ДЗ|Задание|Проект)\s*\d+[.:\s–-]*", "", title, flags=re.I
+        r"^(?:Кейс|ДЗ|Задание|Проект)\s*\d+[.:\s–-]*", "", title, flags=re.IGNORECASE
     ).strip()
     if len(stem) < 8 or not re.fullmatch(r"[\w ()–.,-]+", stem):
         return []
@@ -114,10 +113,12 @@ def checklist(archive, record_id):
     material = assignment_material(archive, row)
     if material:
         sources.append(material)
-        materials = list(archive.db.execute(
-            "SELECT * FROM records WHERE source='lms' AND scope=? AND parent=? AND kind='attachment'",
-            (material["scope"], material["key"]),
-        ))
+        materials = list(
+            archive.db.execute(
+                "SELECT * FROM records WHERE source='lms' AND scope=? AND parent=? AND kind='attachment'",
+                (material["scope"], material["key"]),
+            )
+        )
         sources.extend(materials)
     comments = list(
         archive.db.execute(

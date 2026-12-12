@@ -1,17 +1,18 @@
 """Private, content-deduplicated originals, with a record and version manifest."""
 
-from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import tempfile
 import unicodedata
+from contextlib import contextmanager
+from pathlib import Path
 
 from .common import Problem
+from .file_io import max_bytes
 
 
 class DiskReserve(Problem):
@@ -36,7 +37,9 @@ def _segment(value, limit=120):
     )
     value = re.sub(r'[\\/:*?"<>|]+', "_", value).strip(" .")
     name = value.encode()[:limit].decode(errors="ignore").strip(" .") or "unnamed"
-    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0], re.I):
+    if re.fullmatch(
+        r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".")[0], re.IGNORECASE
+    ):
         name = "_" + name
     return name
 
@@ -79,12 +82,14 @@ def _object_path(root, digest):
 
 @contextmanager
 def _incoming(folder):
-    tmp = tempfile.NamedTemporaryFile(dir=folder, prefix=".incoming-", delete=False)
-    try:
-        yield tmp
-    finally:
-        tmp.close()
-        Path(tmp.name).unlink(missing_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=folder, prefix=".incoming-", delete=False
+    ) as tmp:
+        try:
+            yield tmp
+        finally:
+            tmp.close()
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 def _publish_temp(tmp, obj):
@@ -97,7 +102,7 @@ def _publish_temp(tmp, obj):
         os.link(tmp.name, obj)
     except FileExistsError:
         if obj.is_symlink() or not obj.is_file():
-            raise Problem("Unexpected file library object")
+            raise Problem("Unexpected file library object") from None
 
 
 def _check_cap(size, cap):
@@ -106,8 +111,6 @@ def _check_cap(size, cap):
 
 
 def _store_object(root, data):
-    from .extract import max_bytes
-
     reserve = max(0, int(os.getenv("CU_LIBRARY_RESERVE_MIB", "8192"))) * 1024**2
     configured = os.getenv("CU_ORIGINAL_MIB")
     cap = int(configured) * 1024**2 if configured else None
@@ -183,7 +186,7 @@ def save_original(archive, source, scope, key, version, name, data, *, channel="
         os.link(obj, path)
     except FileExistsError:
         if path.is_symlink() or not obj.samefile(path):
-            raise Problem("Library filename collision")
+            raise Problem("Library filename collision") from None
     archive.db.execute("""CREATE TABLE IF NOT EXISTS file_originals(
         source TEXT, scope TEXT, key TEXT, version TEXT, path TEXT, sha256 TEXT, size INTEGER,
         PRIMARY KEY(source,scope,key,version))""")

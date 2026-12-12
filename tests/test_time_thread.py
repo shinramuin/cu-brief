@@ -1,6 +1,7 @@
 import tempfile
 import unittest
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
+
 from cu_brief.archive import Archive
 from cu_brief.common import Problem
 from cu_brief.library import original_path
@@ -26,17 +27,21 @@ class TimeThreadTest(unittest.TestCase):
         self.scan.issue("other", "existing issue")
         self.api = Mock()
         self.posts = {
-            ROOT: dict(
-                id=ROOT, channel_id=CID, message="Task", user_id="me", create_at=123
-            ),
-            REPLY: dict(
-                id=REPLY,
-                channel_id=CID,
-                root_id=ROOT,
-                message="Here",
-                user_id="me",
-                file_ids=[FID],
-            ),
+            ROOT: {
+                "id": ROOT,
+                "channel_id": CID,
+                "message": "Task",
+                "user_id": "me",
+                "create_at": 123,
+            },
+            REPLY: {
+                "id": REPLY,
+                "channel_id": CID,
+                "root_id": ROOT,
+                "message": "Here",
+                "user_id": "me",
+                "file_ids": [FID],
+            },
         }
         self.routes = {
             "/posts/" + REPLY: self.posts[REPLY],

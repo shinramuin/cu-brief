@@ -2,20 +2,21 @@
 
 import base64
 import getpass
-import mimetypes
 import hashlib
+import mimetypes
 from datetime import datetime, timedelta
 from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
+import recurring_ical_events
 from defusedxml import ElementTree as ET
 from icalendar import Calendar
-import recurring_ical_events
 
-from ..sync_modes import known, pending_downloads
 from ..auth import save
-from ..extract import attachment, max_bytes
-from ..common import Api, Problem, YANDEX, checked, same_origin, session, stamp
+from ..common import YANDEX, Api, Problem, checked, same_origin, session, stamp
+from ..extract import attachment
+from ..file_io import max_bytes
+from ..sync_modes import known, pending_downloads
 
 NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
 ZONE = ZoneInfo("Europe/Moscow")

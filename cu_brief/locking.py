@@ -1,5 +1,8 @@
 """Exclusive file locks released automatically when the handle closes."""
+
 import os
+
+__all__ = ["LOCK_EX", "LOCK_NB", "flock"]
 
 if os.name == "nt":
     import errno
@@ -22,4 +25,4 @@ if os.name == "nt":
                     raise BlockingIOError("Source busy") from exc
                 time.sleep(0.1)
 else:
-    from fcntl import flock, LOCK_EX, LOCK_NB
+    from fcntl import LOCK_EX, LOCK_NB, flock

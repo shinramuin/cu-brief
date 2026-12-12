@@ -68,7 +68,7 @@ def attention_candidates(days: int = 7, offset: int = 0, limit: int = 30):
 @server.tool(annotations=READ_ONLY)
 def course_standing(course_id: int = 0):
     """List courses or read evidenced grades, weights and pass requirements for an LMS course ID."""
-    from .standing import courses, course
+    from .standing import course, courses
 
     return read_db(lambda a: course(a, course_id) if course_id else courses(a))
 

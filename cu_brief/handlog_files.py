@@ -1,29 +1,25 @@
 """Preserve handbook resources referenced by the archived article text."""
 
 import hashlib
-import io
 import re
-import zipfile
 from collections import defaultdict
 from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-from pypdf import PdfReader
-
 from .archive import Scan
-from .common import Problem, checked, now, reason, session
-
-from .extract import extract, max_bytes, office, read_response
-from .sync_modes import known, reuse_extraction
+from .common import Problem, now, reason
+from .extract import extraction_bytes, native_text
+from .file_io import download_file
 from .library import original_path, save_original
-from .sources.handlog import BASE, READER, SCOPE, UUID
+from .sources.handlog_model import BASE, READER, SCOPE, UUID
+from .sync_modes import known, reuse_extraction
 
 # A handbook article is also a link directory. Only fetch known file routes.
 _RESOURCE = re.compile(
     rf"https://(?:(?:note\.)?cuhandlog\.ru/attachments/{UUID}"
     r"|static\.centraluniversity\.ru/[^\s<>()?#]+?\.pdf)"
     r"(?=$|[\s)\]>])",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -47,22 +43,7 @@ def download(url):
     if not _RESOURCE.fullmatch(url):
         raise Problem("Unexpected handbook resource URL")
     url = url.replace(BASE + "/", READER + "/", 1)
-    with (
-        session() as client,
-        client.get(
-            url, stream=True, allow_redirects=False, timeout=(10, 40)
-        ) as response,
-    ):
-        checked(response)
-        mime = response.headers.get("Content-Type", "").partition(";")[0].lower()
-        if mime in ("text/html", "application/xhtml+xml"):
-            raise Problem("Handbook returned an HTML page for a file")
-        data = read_response(response)
-        if not data or data[:512].lstrip().lower().startswith(
-            (b"<!doctype html", b"<html")
-        ):
-            raise Problem("Handbook returned an empty file or an HTML page")
-        return data
+    return download_file(url, "Handbook")
 
 
 def filename(label, data):
@@ -79,36 +60,6 @@ def filename(label, data):
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return label + ".webp"
     return label
-
-
-def native_text(name, data, profile=None):
-    """Use the selected decoders, or the original handbook reader for legacy calls."""
-    ext = PurePosixPath(name).suffix.lower()
-    try:
-        if profile:
-            return extract(name, data, profile=profile)
-        if data.startswith(b"%PDF-"):
-            pages = [
-                (page.extract_text() or "").strip()
-                for page in PdfReader(io.BytesIO(data)).pages
-            ]
-            if any(pages):
-                return "\n".join(pages), "text" if all(pages) else "partial"
-        elif ext in {".docx", ".xlsx"}:
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                if sum(member.file_size for member in archive.infolist()) > max_bytes():
-                    raise Problem("Archive exceeds extraction limit")
-                body = office(archive, ext[1:])
-                if body.strip():
-                    has_media = any(
-                        "/media/" in member.filename
-                        or "/embeddings/" in member.filename
-                        for member in archive.infolist()
-                    )
-                    return body, "partial" if has_media else "text"
-    except Exception as exc:
-        return reason(exc), "unparsed"
-    return "", "original"
 
 
 def backfill(archive, *, limit=None):
@@ -144,19 +95,37 @@ def _preserve(scan, *, limit, current):
             (SCOPE, current, scan.tag),
         )
     groups = defaultdict(list)
+    article_keys = set()
+    referenced_keys = set()
     for article in articles:
+        article_keys.add(article["key"])
         for url, label in resources(article["body"]).items():
             digest = hashlib.sha256(url.encode()).hexdigest()
             key = article["key"] + "/file/" + digest
             channel = article["channel"] + " / " + article["title"]
             groups[url].append((article["key"], key, channel, label))
+            referenced_keys.add(key)
     prior = {
         row["key"]: row
         for row in scan.db.execute(
-            "SELECT key,coverage,state,seen FROM records WHERE source='handlog' AND scope=? AND kind='attachment'",
+            """SELECT key,coverage,state,seen,parent,title,url,version,channel FROM records
+            WHERE source='handlog' AND scope=? AND kind='attachment'""",
             (SCOPE,),
         )
     }
+    if not current:
+        # A newer article reader may omit a link whose file row is still archived.
+        for key, row in prior.items():
+            url, parent = row["url"], row["parent"]
+            if (
+                key in referenced_keys
+                or parent not in article_keys
+                or not _RESOURCE.fullmatch(url)
+            ):
+                continue
+            digest = hashlib.sha256(url.encode()).hexdigest()
+            if row["version"] == digest and key == parent + "/file/" + digest:
+                groups[url].append((parent, key, row["channel"], row["title"]))
 
     def retry_order(item):
         failures = [
@@ -166,13 +135,13 @@ def _preserve(scan, *, limit, current):
         ]
         return (bool(failures), min(failures, default=""), item[0])
 
-    counts = dict(
-        discovered=sum(map(len, groups.values())),
-        saved=0,
-        existing=0,
-        failed=0,
-        pending=0,
-    )
+    counts = {
+        "discovered": sum(map(len, groups.values())),
+        "saved": 0,
+        "existing": 0,
+        "failed": 0,
+        "pending": 0,
+    }
     attempts = 0
     for url, items in sorted(groups.items(), key=retry_order):
         version = hashlib.sha256(url.encode()).hexdigest()
@@ -204,8 +173,8 @@ def _preserve(scan, *, limit, current):
             continue
         attempts += 1
         try:
-            data = source_path.read_bytes() if source_path else download(url)
-        except Exception as exc:
+            data = extraction_bytes(source_path) if source_path else download(url)
+        except (OSError, Problem, ValueError) as exc:
             detail = reason(exc)
             for parent, key, channel, label in missing:
                 scan.put(

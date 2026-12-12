@@ -1,8 +1,8 @@
-from cu_brief import locking as fcntl
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from cu_brief import locking as fcntl
 from cu_brief.archive import Archive
 from cu_brief.cli import sync
 
@@ -23,10 +23,10 @@ class SyncProgressTest(unittest.TestCase):
 
             with (
                 (archive.folder / "time.lock").open("a") as lock,
-                patch("cu_brief.cli.credentials", return_value={}),
-                patch("cu_brief.cli.collect_links", return_value={}),
-                patch("cu_brief.cli.time.monotonic", return_value=100.0),
-                patch("cu_brief.cli.importlib.import_module") as module,
+                patch("cu_brief.jobs.credentials", return_value={}),
+                patch("cu_brief.jobs.collect_links", return_value={}),
+                patch("cu_brief.jobs.time.monotonic", return_value=100.0),
+                patch("cu_brief.jobs.importlib.import_module") as module,
             ):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 module.return_value.sync.side_effect = reader

@@ -21,7 +21,7 @@ CLOSED = {
 }
 ACTION = re.compile(
     r"\b(?:submit|register|complete|fill out|please send|sign up|due by|deadline|resubmit|upload|bring|сда[тй]|сдать|сдайте|пришли|пришлите|заполн|зарегистрир|регистраци|дедлайн|перен[её]с|перенос|подайте|выберите|загрузите|необходимо|нужно|до\s+\d)",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -29,7 +29,7 @@ def instant(value):
     if not value:
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
         return (
             parsed.replace(tzinfo=ZONE)
             if not parsed.tzinfo
@@ -37,6 +37,31 @@ def instant(value):
         )
     except ValueError:
         return None
+
+
+def event_end(body, occurrence):
+    """Match the desktop's iCalendar and shared-calendar interval handling."""
+    fields = {}
+    for key, value in re.findall(
+        r"^(DTSTART|DTEND|end):[ \t]*(\S+)", body, re.MULTILINE
+    ):
+        fields.setdefault(key, value)
+    raw = fields.get("DTEND") or fields.get("end")
+    end = instant(raw)
+    if not end or not occurrence:
+        return end
+    start = fields.get("DTSTART")
+    if start and instant(start):
+        # The source records local calendar properties next to an offset-aware
+        # occurrence. Anchor floating durations to that actual occurrence.
+        local_start = datetime.fromisoformat(start)
+        local_end = datetime.fromisoformat(raw)
+        if local_start.tzinfo is None and local_end.tzinfo is None:
+            try:
+                return occurrence + (local_end - local_start)
+            except OverflowError:
+                return None
+    return end
 
 
 def attention(archive, days=7, at=None):
@@ -53,7 +78,9 @@ def attention(archive, days=7, at=None):
         "events": [],
         "messages to check": [],
     }
-    sql = f"""SELECT {COLUMNS},substr(r.body,1,1600) excerpt FROM records r
+    sql = f"""SELECT {COLUMNS},
+             CASE WHEN kind='event' THEN r.body ELSE substr(r.body,1,1600) END excerpt
+      FROM records r
       WHERE kind IN ('assignment','calendar task','event','message','reply','comment','email')
         AND (kind IN ('assignment','calendar task','event') OR
              (state!='own' AND (state!='' OR (published>=? AND published<?) OR
@@ -75,22 +102,24 @@ def attention(archive, days=7, at=None):
                 continue
             if due:
                 past = (
-                    due.date() < today.date() if len(row["due"]) == 10 else due < today
+                    due.date() < today.date()
+                    if len(row["due"]) in (8, 10)
+                    else due < today
                 )
                 row["timing"] = "overdue" if past else "upcoming"
             else:
                 row["timing"] = "date unclear" if row["due"] else "no listed deadline"
             data["assignments"].append(row)
         elif kind == "event":
-            end_match = re.search(r"^DTEND: ([^\s]+)", row["excerpt"], re.M)
-            ends = instant(end_match[1]) if end_match else None
+            ends = event_end(row["excerpt"], due)
+            row["excerpt"] = row["excerpt"][:1600]
             if (
                 due
                 and due < end
                 and (
                     due >= today
                     or (ends and ends > today)
-                    or (len(row["due"]) == 10 and due.date() == today.date())
+                    or (len(row["due"]) in (8, 10) and due.date() == today.date())
                 )
             ):
                 data["events"].append(row)

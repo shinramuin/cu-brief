@@ -1,7 +1,7 @@
 import io
 import tempfile
-import zipfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from cu_brief.archive import Archive
@@ -57,6 +57,37 @@ class HandbookFilesTest(unittest.TestCase):
                     "SELECT COUNT(*) FROM records WHERE kind='attachment'"
                 ).fetchone()[0],
                 0,
+            )
+
+    def test_backfill_retries_archived_reference_missing_from_article_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Archive(folder)
+            self.addCleanup(archive.db.close)
+            scan = archive.start("handlog")
+            scan.put(SCOPE, "article", "handbook article", "Раздел", URL)
+            with patch(
+                "cu_brief.handlog_files.download", side_effect=Problem("Redirect")
+            ):
+                self.assertEqual(backfill(archive)["failed"], 1)
+            before = archive.db.execute(
+                "SELECT id,key,version FROM records WHERE kind='attachment'"
+            ).fetchone()
+            scan.put(SCOPE, "article", "handbook article", "Раздел", "Imported again")
+            with patch(
+                "cu_brief.handlog_files.download", return_value=b"content"
+            ) as get:
+                self.assertEqual(backfill(archive)["saved"], 1)
+                self.assertEqual(backfill(archive)["existing"], 1)
+            get.assert_called_once_with(URL)
+            after = archive.db.execute(
+                "SELECT id,key,version FROM records WHERE kind='attachment'"
+            ).fetchone()
+            self.assertEqual(before, after)
+            self.assertEqual(
+                original_path(
+                    archive, "handlog", SCOPE, after["key"], after["version"]
+                ).read_bytes(),
+                b"content",
             )
 
     def test_resumes_and_preserves_each_article_relationship(self):

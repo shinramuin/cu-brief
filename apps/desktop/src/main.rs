@@ -7,8 +7,10 @@ mod design;
 mod draft_review;
 mod entry;
 mod personalize;
+mod refresh;
 use cu_brief_desktop::preferences::{Start, Zone};
 use personalize::{Edit, Editor, SystemStyle, Watch};
+use refresh::RefreshState;
 mod keyboard;
 mod views;
 
@@ -113,7 +115,6 @@ struct App {
     animation: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     access: accessibility::Access,
-    lang: Language,
     loaded: bool,
     overdue: bool,
     menu: Option<bool>,
@@ -123,14 +124,12 @@ struct App {
     page: Page,
     data: Schedule,
     archive_error: Option<String>,
-    reading: bool,
+    reading: RefreshState,
     checks: Value,
-    checking: bool,
+    checking: RefreshState,
     checked_at: String,
     connecting: bool,
     sync: Option<SyncRun>,
-    sync_options: SyncOptions,
-    run_history: History,
     notice: String,
     drafts: Option<Value>,
     draft_busy: bool,
@@ -169,7 +168,8 @@ fn now() -> schedule::Moment {
 }
 fn snapshot(zone: Zone) -> Result<Schedule, String> {
     let db = schedule::open()?;
-    schedule::load_in_zone(&db, now(), zone).map_err(|e| e.to_string())
+    let read = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    schedule::load_in_zone(&read, now(), zone).map_err(|e| e.to_string())
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -220,7 +220,6 @@ impl App {
             animation: None,
             #[cfg(target_os = "linux")]
             access,
-            lang: prefs.language,
             loaded: false,
             overdue: false,
             menu: None,
@@ -234,14 +233,12 @@ impl App {
             },
             data: Schedule::default(),
             archive_error: None,
-            reading: false,
+            reading: RefreshState::default(),
             checks: Value::Null,
-            checking: false,
+            checking: RefreshState::default(),
             checked_at: String::new(),
             connecting: false,
             sync: None,
-            sync_options: prefs.sync,
-            run_history: prefs.sync.history,
             notice,
             drafts: None,
             draft_busy: false,
@@ -268,23 +265,36 @@ impl App {
         )
     }
     fn reload(&mut self) -> Task<Message> {
-        if self.reading {
+        if !self.reading.request() {
             return Task::none();
         }
-        self.reading = true;
-        {
-            let zone = self.saved.dates.zone;
-            background(move || snapshot(zone), Message::Loaded)
+        let zone = self.saved.dates.zone;
+        background(move || snapshot(zone), Message::Loaded)
+    }
+    fn apply_snapshot(&mut self, data: Schedule, key: Option<String>) -> Task<Message> {
+        let pending = self.reading.finish();
+        if data.display_zone != self.saved.dates.zone {
+            return self.reload();
+        }
+        self.loaded = true;
+        self.data = data;
+        self.archive_error = None;
+        let focus = key
+            .filter(|_| matches!(self.page, Page::Day | Page::Assessments))
+            .map_or_else(Task::none, keyboard::focus);
+        if pending {
+            Task::batch([focus, self.reload()])
+        } else {
+            focus
         }
     }
     fn syncing(&self) -> bool {
         self.sync.as_ref().is_some_and(|run| run.result.is_none())
     }
     fn check(&mut self) -> Task<Message> {
-        if self.checking {
+        if !self.checking.request() {
             return Task::none();
         }
-        self.checking = true;
         background(|| bridge::json(&["check-connections"]), Message::Checked)
     }
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -371,41 +381,30 @@ impl App {
                 return Self::scroll_to(0.);
             }
             Message::Tick => {
-                return self.reload();
-            }
-            Message::Loaded(result) => {
-                self.reading = false;
-                match result {
-                    Ok(data) if data.display_zone != self.saved.dates.zone => return self.reload(),
-                    Ok(data)
-                        if self.loaded && matches!(self.page, Page::Day | Page::Assessments) =>
-                    {
-                        return keyboard::current_focus()
-                            .map(move |key| Message::ApplySnapshot(data.clone(), key));
-                    }
-                    Ok(data) => {
-                        self.loaded = true;
-                        self.data = data;
-                        self.archive_error = None;
-                    }
-                    Err(e) => self.archive_error = Some(e),
-                }
-            }
-            Message::ApplySnapshot(data, key) => {
-                if data.display_zone != self.saved.dates.zone {
+                // A slow read should not turn timer ticks into a continuous read loop.
+                if !self.reading.active() {
                     return self.reload();
                 }
-                self.data = data;
-                self.archive_error = None;
-                if let Some(key) =
-                    key.filter(|_| matches!(self.page, Page::Day | Page::Assessments))
-                {
-                    return keyboard::focus(key);
-                }
             }
+            Message::Loaded(result) => match result {
+                Ok(data) if self.loaded && matches!(self.page, Page::Day | Page::Assessments) => {
+                    return keyboard::current_focus()
+                        .map(move |key| Message::ApplySnapshot(data.clone(), key));
+                }
+                Ok(data) => return self.apply_snapshot(data, None),
+                Err(e) => {
+                    self.archive_error = Some(e);
+                    if self.reading.finish() {
+                        return self.reload();
+                    }
+                }
+            },
+            Message::ApplySnapshot(data, key) => return self.apply_snapshot(data, key),
             Message::Check => return self.check(),
             Message::Checked(result) => {
-                self.checking = false;
+                if self.checking.finish() {
+                    return self.check();
+                }
                 self.checked_at = now().to_rfc3339();
                 match result {
                     Ok(data) => self.checks = data,
@@ -419,7 +418,7 @@ impl App {
                 if !self.syncing() {
                     let options = SyncOptions {
                         history,
-                        ..self.sync_options
+                        ..self.saved.sync
                     };
                     self.menu = None;
                     self.save_import_options(options);
@@ -430,7 +429,7 @@ impl App {
                 if !self.syncing() {
                     let options = SyncOptions {
                         content,
-                        ..self.sync_options
+                        ..self.saved.sync
                     };
                     self.menu = None;
                     self.save_import_options(options);
@@ -442,11 +441,13 @@ impl App {
                     return Task::none();
                 }
                 self.menu = None;
-                self.run_history = self.sync_options.history;
-                self.sync = Some(SyncRun::default());
+                self.sync = Some(SyncRun {
+                    history: self.saved.sync.history,
+                    ..SyncRun::default()
+                });
                 self.notice.clear();
                 let (send, receive) = iced::futures::channel::mpsc::unbounded();
-                let options = self.sync_options;
+                let options = self.saved.sync;
                 std::thread::spawn(move || {
                     let result = bridge::sync(options, |event| {
                         let _ = send.unbounded_send(Message::SyncUpdate(event));
@@ -463,9 +464,9 @@ impl App {
             Message::SyncFinished(result) => {
                 if let Some(run) = &mut self.sync {
                     run.finish(result);
-                }
-                if self.sync_options.history == History::Saved {
-                    return self.reload();
+                    if run.history == History::Saved {
+                        return self.reload();
+                    }
                 }
                 return Task::batch([self.reload(), self.check()]);
             }

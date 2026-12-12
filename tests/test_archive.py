@@ -1,4 +1,5 @@
 import io
+import sqlite3
 import tempfile
 import unittest
 import zipfile
@@ -80,7 +81,7 @@ class ArchiveTest(unittest.TestCase):
         a = Archive(self.temp.name, readonly=True)
         self.addCleanup(a.db.close)
         self.assertEqual(a.search("anything"), [])
-        with self.assertRaises(Exception):
+        with self.assertRaises(sqlite3.OperationalError):
             a.start("time")
 
     def test_attention_skips_historical_bodies_and_keeps_legacy_dates(self):
@@ -197,6 +198,7 @@ END:VCALENDAR"""
             safe_url(url + "?comment=22"), "https://t.me/c/42/9?comment=22"
         )
         from unittest.mock import patch
+
         with patch.object(telegram, "PROXY", "socks5h://127.0.0.1:10808"):
             c = telegram.client({"api_id": 123, "api_hash": "test"})
         self.assertIsNotNone(c)

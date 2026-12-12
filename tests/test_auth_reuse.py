@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +7,16 @@ from cu_brief.common import Problem
 
 
 class SessionReuseTest(unittest.TestCase):
+    def test_browser_signin_honors_playwright_node_override(self):
+        runtime = "/native-runtime/node"
+        with (
+            patch.dict(os.environ, {"PLAYWRIGHT_NODEJS_PATH": runtime}),
+            patch("subprocess.Popen", side_effect=PermissionError) as spawn,
+            self.assertRaises(PermissionError),
+        ):
+            auth._browser_signin(["mail"])
+        self.assertEqual(spawn.call_args.args[0][0], runtime)
+
     def test_group_only_signs_in_expired_service(self):
         with (
             patch.object(auth, "credentials", side_effect=lambda s: {"cookie": s}),
@@ -47,9 +58,9 @@ class SessionReuseTest(unittest.TestCase):
                 auth, "credentials", side_effect=Problem("Desktop keyring is locked")
             ),
             patch.object(auth, "_browser_signin") as browser,
+            self.assertRaisesRegex(Problem, "locked"),
         ):
-            with self.assertRaisesRegex(Problem, "locked"):
-                auth.university("lms")
+            auth.university("lms")
         browser.assert_not_called()
 
     def test_missing_signin_and_expired_passport_only_start_requested_services(self):

@@ -15,14 +15,58 @@ from defusedxml import ElementTree as ET
 from pypdf import PdfReader
 
 from .common import Problem, clean, reason
-from .sync_modes import known, reuse_extraction
+from .file_io import max_bytes
 from .library import original_path, save_original
+from .sync_modes import known, reuse_extraction
 
-TEXT = set(
-    "txt md csv tsv json jsonl xml yaml yml rst tex py js ts css sql c cpp h java kt go rs ipynb log ics srt vtt rtf".split()
-)
-AUDIO = set("mp3 mp4 m4a mov mkv webm ogg oga opus wav aac flac avi mpeg".split())
-IMAGE = set("png jpg jpeg webp tif tiff bmp gif".split())
+TEXT = {
+    "txt",
+    "md",
+    "csv",
+    "tsv",
+    "json",
+    "jsonl",
+    "xml",
+    "yaml",
+    "yml",
+    "rst",
+    "tex",
+    "py",
+    "js",
+    "ts",
+    "css",
+    "sql",
+    "c",
+    "cpp",
+    "h",
+    "java",
+    "kt",
+    "go",
+    "rs",
+    "ipynb",
+    "log",
+    "ics",
+    "srt",
+    "vtt",
+    "rtf",
+}
+AUDIO = {
+    "mp3",
+    "mp4",
+    "m4a",
+    "mov",
+    "mkv",
+    "webm",
+    "ogg",
+    "oga",
+    "opus",
+    "wav",
+    "aac",
+    "flac",
+    "avi",
+    "mpeg",
+}
+IMAGE = {"png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif"}
 VIDEO = {"mp4", "mov", "mkv", "webm", "avi", "mpeg"}
 VISUAL_GAP = "\nVisual track not indexed."
 SAVED_PARSE_COVERAGE = """coverage NOT IN ('text','directory')
@@ -45,23 +89,10 @@ def is_video(ext, mime):
     return mime.lower().startswith("video/") or ext in VIDEO
 
 
-def max_bytes():
-    return int(os.environ.get("CU_FILE_MIB", "128")) * 1024 * 1024
-
-
-def read_response(response):
-    with response:
-        chunks = bytearray()
-        for part in response.iter_content(65536):
-            if len(chunks) + len(part) > max_bytes():
-                raise Problem("File exceeds CU_FILE_MIB")
-            chunks.extend(part)
-        return bytes(chunks)
-
-
 def execute(cmd, data=None, timeout=180):
     run = subprocess.run(
         cmd,
+        check=False,
         input=data,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -215,7 +246,7 @@ def extract(name, data, mime="", depth=0, *, profile=None):
         for i, page in enumerate(PdfReader(io.BytesIO(data)).pages, 1):
             try:
                 content = (page.extract_text() or "").strip()
-            except Exception:
+            except Exception:  # noqa: BLE001 - isolate malformed PDF pages before OCR
                 content = ""
             if not content:
                 if (
@@ -248,6 +279,8 @@ def extract(name, data, mime="", depth=0, *, profile=None):
                 if not content:
                     missing.append(str(i))
             pages.append(content)
+        if not any(pages) and profile != "text":
+            raise Problem("PDF contains no extractable text")
         return "\n".join(pages) + (
             "\nPages with no readable text: " + ", ".join(missing) if missing else ""
         ), ("deferred" if profile == "text" else "partial") if missing else "text"
@@ -267,7 +300,7 @@ def extract(name, data, mime="", depth=0, *, profile=None):
                         depth=depth + 1,
                         profile=profile,
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - keep readable members of a damaged archive
                     return reason(exc), "partial"
 
             if ext != "zip":
@@ -308,7 +341,9 @@ def extract(name, data, mime="", depth=0, *, profile=None):
         return ocr(data), "text"
     if ext in AUDIO or mode.startswith(("audio/", "video/")):
         body = transcribe(data, ext)
-        return (body + VISUAL_GAP, "partial") if is_video(ext, mode) else (body, "text")
+        if body.strip() and is_video(ext, mode):
+            return body + VISUAL_GAP, "partial"
+        return body, "text"
     if profile and data and not re.search(rb"[\x00-\x08\x0e-\x1f\x7f]", data):
         try:
             return data.decode("utf-8-sig"), "text"
@@ -317,10 +352,51 @@ def extract(name, data, mime="", depth=0, *, profile=None):
     raise Problem("No text decoder for this file type")
 
 
+def extract_attachment(name, data, mime="", *, profile=None):
+    body, status = extract(name, data, mime, profile=profile)
+    if not body.strip():
+        raise Problem("File contained no extractable text")
+    return body, status
+
+
+def native_text(name, data, profile=None):
+    """Use the selected decoders, or the original handbook reader for legacy calls."""
+    ext = Path(name).suffix.lower()
+    try:
+        if profile:
+            return extract_attachment(name, data, profile=profile)
+        if data.startswith(b"%PDF-"):
+            pages = [
+                (page.extract_text() or "").strip()
+                for page in PdfReader(io.BytesIO(data)).pages
+            ]
+            if any(pages):
+                return "\n".join(pages), "text" if all(pages) else "partial"
+        elif ext in {".docx", ".xlsx"}:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                if sum(member.file_size for member in archive.infolist()) > max_bytes():
+                    raise Problem("Archive exceeds extraction limit")
+                body = office(archive, ext[1:])
+                if body.strip():
+                    has_media = any(
+                        "/media/" in member.filename
+                        or "/embeddings/" in member.filename
+                        for member in archive.infolist()
+                    )
+                    return body, "partial" if has_media else "text"
+    except Exception as exc:  # noqa: BLE001 - legacy decoder boundary
+        return reason(exc), "unparsed"
+    return "", "original"
+
+
 def extraction_bytes(path):
     if path.stat().st_size > max_bytes():
         raise Problem("Original saved; text extraction exceeds CU_FILE_MIB")
     return path.read_bytes()
+
+
+def extract_original(name, path, mime, *, profile=None):
+    return extract_attachment(name, extraction_bytes(path), mime, profile=profile)
 
 
 def saved_video_transcript(scan, scope, key, version):
@@ -373,7 +449,7 @@ def attachment(
                 loader(),
                 channel=channel,
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - third-party download callback
         body, status = reason(exc), "unavailable"
         scan.issue(file_issue, body)
         if cached or transcript is not None:
@@ -392,12 +468,8 @@ def attachment(
                 if skipped:
                     body, status = skipped, "deferred"
                 else:
-                    body, status = extract(
-                        name, extraction_bytes(path), mime, profile=content
-                    )
-                if not body.strip():
-                    raise Problem("File contained no extractable text")
-            except Exception as exc:
+                    body, status = extract_original(name, path, mime, profile=content)
+            except Exception as exc:  # noqa: BLE001 - retain the original on decoder failure
                 body, status = reason(exc), "unparsed"
     scan.put(
         scope,
@@ -431,20 +503,27 @@ def extraction_mime(state):
 
 def parse_deferred(archive, source, profile, on_record):
     """Retry deferred or failed extraction from originals already saved locally."""
-    from .archive import VISIBLE_RECORD
+    from .archive import EMPTY_ATTACHMENT_TEXT, VISIBLE_RECORD
 
     ids = archive.db.execute(
         f"""SELECT id FROM records r WHERE source=? AND {VISIBLE_RECORD}
-           AND {SAVED_PARSE_COVERAGE} ORDER BY id""",
-        (source,),
+           AND {SAVED_PARSE_COVERAGE}
+           UNION ALL SELECT id FROM records r INDEXED BY by_empty_attachment_text
+           WHERE source=? AND {VISIBLE_RECORD}
+           AND {EMPTY_ATTACHMENT_TEXT} ORDER BY id""",
+        (source, source),
     ).fetchall()
     complete = True
     for (rid,) in ids:
         row = archive.db.execute(
-            f"SELECT scope,key,title,version,state,coverage FROM records WHERE id=? AND {SAVED_PARSE_COVERAGE}",
+            f"""SELECT scope,key,title,version,state,coverage FROM records WHERE id=?
+                AND (({SAVED_PARSE_COVERAGE}) OR ({EMPTY_ATTACHMENT_TEXT}))""",
             (rid,),
         ).fetchone()
-        if not row or reuse_extraction(row["coverage"], row["state"], profile):
+        if not row or (
+            row["coverage"] != "text"
+            and reuse_extraction(row["coverage"], row["state"], profile)
+        ):
             continue
         mime = extraction_mime(row["state"])
         if deferred_media(row["title"], mime, profile):
@@ -455,29 +534,29 @@ def parse_deferred(archive, source, profile, on_record):
             )
             if path is None:
                 # A failed download needs a file retry before it is eligible here.
-                if row["coverage"] == "deferred":
+                if row["coverage"] in ("deferred", "text"):
                     complete = False
                 continue
             on_record()
-            body, status = extract(
-                row["title"], extraction_bytes(path), mime, profile=profile
-            )
-            if not body.strip():
-                complete = False
-                continue
-            archive.db.execute(
-                """UPDATE records SET body=?,coverage=?,state=? WHERE id=? AND version=?
-                   AND state=? AND coverage=?""",
-                (
-                    clean(body),
-                    status,
-                    extraction_state(profile, mime),
-                    rid,
-                    row["version"],
-                    row["state"],
-                    row["coverage"],
-                ),
-            )
-        except Exception:
+            body, status = extract_original(row["title"], path, mime, profile=profile)
+        except Exception as exc:  # noqa: BLE001 - isolate decoder failures per saved file
             complete = False
+            if row["coverage"] == "deferred":
+                # Limited decoders may already have indexed entire pages of text.
+                # Keep their text and profile available for the next upgrade attempt.
+                continue
+            body, status = reason(exc), "unparsed"
+        archive.db.execute(
+            """UPDATE records SET body=?,coverage=?,state=? WHERE id=? AND version=?
+               AND state=? AND coverage=? AND (coverage!='text' OR body='')""",
+            (
+                clean(body),
+                status,
+                extraction_state(profile, mime),
+                rid,
+                row["version"],
+                row["state"],
+                row["coverage"],
+            ),
+        )
     return complete

@@ -1,30 +1,13 @@
 """Import the published CU Handlog mirror and its article directory."""
 
-import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, SoupStrainer
 
-from ..sync_modes import known
 from ..common import Problem, checked, reason, safe_url, session
-
-BASE = "https://cuhandlog.ru"
-READER = "https://note.cuhandlog.ru"
-SEED = "/space/e5dfbae9-cb93-4db7-a067-729cb706d49b/article/36b29d9f-a4ed-4395-9f20-15b62af6d819"
-UUID = r"[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}"
-ARTICLE = re.compile(rf"/space/{UUID}/article/{UUID}")
-SCOPE = "handbook"
-
-
-@dataclass(frozen=True)
-class Entry:
-    path: str
-    title: str
-    parent: str
-    section: str
-    unavailable: bool
+from ..sync_modes import known
+from .handlog_model import ARTICLE, BASE, READER, SCOPE, SEED, Entry
 
 
 def fetch(path):
@@ -211,10 +194,10 @@ def sync(scan, creds, full=False):
                 future_entries[pool.submit(load, entry)] = entry
         scan.db.commit()
         for count, future in enumerate(as_completed(future_entries), 1):
-            entry = future_entries[future]
+            entry = future_entries.pop(future)
             try:
                 title, body, coverage = future.result()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - collect independent article worker failures
                 failures += 1
                 scan.issue(entry.path, reason(exc))
                 continue

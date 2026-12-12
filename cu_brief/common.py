@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
@@ -23,14 +23,14 @@ class Problem(Exception):
 
 
 def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def stamp(value):
     if not value:
         return ""
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
+        return datetime.fromtimestamp(value / 1000, UTC).isoformat()
     return value.isoformat() if isinstance(value, (date, datetime)) else str(value)
 
 
@@ -44,7 +44,9 @@ def safe_url(url):
             or parts.password
         ):
             return ""
-        if re.search(r"/(?:joinchat/|\+|export/|feed/|private/)", parts.path, re.I):
+        if re.search(
+            r"/(?:joinchat/|\+|export/|feed/|private/)", parts.path, re.IGNORECASE
+        ):
             return ""
         query = ""
         if parts.hostname == "t.me" and re.fullmatch(r"comment=[0-9]+", parts.query):
@@ -106,7 +108,7 @@ def render(data):
         except (ValueError, RecursionError):
             pass
     if isinstance(data, str) and re.search(
-        r"<(?:p|div|span|br|h[1-6]|html|li)\b", data, re.I
+        r"<(?:p|div|span|br|h[1-6]|html|li)\b", data, re.IGNORECASE
     ):
         return clean(BeautifulSoup(data, "html.parser").get_text("\n", strip=True))
     return clean(data) if data is not None else ""

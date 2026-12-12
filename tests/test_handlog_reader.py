@@ -3,8 +3,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from cu_brief.common import Problem
+from cu_brief.handlog_files import download, resources
 from cu_brief.sources import handlog
-from cu_brief.handlog_files import resources, download
 
 SITE = "https://note.cuhandlog.ru"
 ROOT = handlog.SEED
@@ -46,11 +46,13 @@ class ReaderMigration(unittest.TestCase):
             entries = reader.directory()
         self.assertEqual([e.path for e in entries], [ROOT, ROOT[:-1] + "a"])
         self.assertEqual((entries[1].parent, entries[1].section), (ROOT, "Корень"))
-        with patch.object(
-            reader, "search_page", side_effect=[page([root]), page([root], 2)]
+        with (
+            patch.object(
+                reader, "search_page", side_effect=[page([root]), page([root], 2)]
+            ),
+            self.assertRaises(Problem),
         ):
-            with self.assertRaises(Problem):
-                reader.directory()
+            reader.directory()
 
     def test_structured_article_preserves_text_table_links_and_media(self):
         from cu_brief.sources import handlog_reader as reader
@@ -106,17 +108,17 @@ class ReaderMigration(unittest.TestCase):
         self.assertIn("Курс | Срок", text)
         self.assertIn(ROOT, text)
         self.assertEqual(resources(text), {OLD_FILE: "exam.pdf"})
-        with patch.object(
-            reader, "article_data", return_value={**payload, "id": CHILD}
+        with (
+            patch.object(reader, "article_data", return_value={**payload, "id": CHILD}),
+            self.assertRaises(Problem),
         ):
-            with self.assertRaises(Problem):
-                reader.read(ROOT)
+            reader.read(ROOT)
 
     def test_reader_migration_keeps_attachment_identity_and_uses_current_host(self):
         self.assertEqual(
             resources("📎 exam.pdf (" + NEW_FILE + ")"), {OLD_FILE: "exam.pdf"}
         )
-        with patch("cu_brief.handlog_files.session") as factory:
+        with patch("cu_brief.file_io.session") as factory:
             get = factory.return_value.__enter__.return_value.get
             response = MagicMock(
                 status_code=200, ok=True, headers={"Content-Type": "application/pdf"}

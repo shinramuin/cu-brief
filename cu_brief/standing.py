@@ -180,7 +180,7 @@ def _syllabus(archive, record):
 def _official_blockers(performance):
     if performance is None:
         return None, {}
-    marker = re.search(r"^blockers:[ \t]*", performance["body"], re.M)
+    marker = re.search(r"^blockers:[ \t]*", performance["body"], re.MULTILINE)
     if not marker:
         return None, {}
     text = performance["body"][marker.end() :]
@@ -296,7 +296,7 @@ def course(archive, identifier):
             r"^(?:Система оценивания и блокеры|Блокеры|Completion Requirements)[ \t]*\n"
             r"(.*?)(?=^(?:Формат пересдач|Retake and Resubmission|Resubmission Policy)|\Z)",
             syllabus["body"],
-            re.S | re.M | re.I,
+            re.DOTALL | re.MULTILINE | re.IGNORECASE,
         )
         if section:
             rules = [line.strip() for line in section[1].splitlines() if line.strip()]
@@ -305,7 +305,7 @@ def course(archive, identifier):
                 r"To pass the course, you must achieve a (?:minimum score of |total score of at least ))"
                 r"(\d+(?:[.,]\d+)?)",
                 " ".join(rules),
-                re.I,
+                re.IGNORECASE,
             )
             if match and "Блокеры" not in rules:
                 threshold = _number(match[1])

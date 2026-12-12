@@ -9,7 +9,6 @@ if [[ -e /etc/NIXOS ]]; then
 fi
 export CU_BRIEF_CLI="${CU_BRIEF_CLI:-$desktop_dir/../../.venv/bin/cu-brief}"
 export CU_BRIEF_DESKTOP="$desktop_dir/target/release/cu-brief-desktop"
-if [[ ! -x target/release/cu-brief-desktop ]]; then
-    cargo build --release --locked
-fi
+# Source checkout only. Let Cargo validate inputs, including removed modules and assets.
+cargo build --release --locked --target-dir "$desktop_dir/target" --quiet
 exec target/release/cu-brief-desktop "$@"

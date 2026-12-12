@@ -10,8 +10,9 @@ from cu_brief.common import Problem
 class TestVault(unittest.TestCase):
     def test_large_sessions_and_interrupted_replacement(self):
         class Store:
-            items = {}
-            fail_manifest = False
+            def __init__(self):
+                self.items = {}
+                self.fail_manifest = False
 
             def get_password(self, key, user):
                 return self.items.get(key)
@@ -26,7 +27,11 @@ class TestVault(unittest.TestCase):
                 del self.items[key]
 
         store = Store()
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CU_BRIEF_HOME=folder), patch.object(native_store, "backend", return_value=store):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(os.environ, CU_BRIEF_HOME=folder),
+            patch.object(native_store, "backend", return_value=store),
+        ):
             self.assertIsNone(native_store.read("example"))
             first = {"sample": "Ж" * 2048}
             native_store.write("example", first)

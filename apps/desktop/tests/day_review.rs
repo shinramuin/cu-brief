@@ -65,7 +65,18 @@ fn compact_summary_keeps_skips_and_partial_results_distinct() {
         "Обновлено 4 из 5 · Time пропущен"
     );
     assert_eq!(run.summary(Language::En), "Updated 4 of 5 · Time skipped");
-    for (source, stage) in [("mail", "failed"), ("yandex", "partial")] {
+    // Completed runs are immutable. Exercise a separate partial refresh.
+    let mut run = SyncRun::default();
+    run.apply(
+        serde_json::from_str(r#"{"sources":["lms","time","mail","yandex","handlog"]}"#).unwrap(),
+    );
+    for (source, stage) in [
+        ("time", "busy"),
+        ("lms", "done"),
+        ("handlog", "done"),
+        ("mail", "failed"),
+        ("yandex", "partial"),
+    ] {
         run.apply(
             serde_json::from_value(serde_json::json!({"source":source,"stage":stage,"records":0}))
                 .unwrap(),

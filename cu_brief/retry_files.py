@@ -1,24 +1,24 @@
 """Revisit file gaps after an extractor becomes available, without rereading chat history."""
 
+import hashlib
+import sqlite3
+import time
 from email import policy
 from email.parser import BytesParser
 from functools import lru_cache
 
 from .archive import TIME_MEMBER_RECORD
 from .auth import credentials
-from .common import Api, Problem, TIME, clean, reason
+from .common import TIME, Api, Problem, clean, reason
 from .extract import (
-    extract,
-    extraction_bytes,
+    extract_original,
     extraction_mime,
     extraction_state,
-    read_response,
 )
+from .file_io import read_response
 from .library import DiskReserve, original_path, save_original
 from .sources import lms
 from .yandex_web import BASE, bootstrap
-import hashlib
-import time
 
 
 def loader(source):
@@ -170,8 +170,10 @@ def retry(archive, sources):
                         )
                         downloading = False
                         row = record_saved_original(archive, row, mime)
-                    text, status = extract(row["title"], extraction_bytes(path), mime)
-                except Exception as exc:
+                    text, status = extract_original(row["title"], path, mime)
+                except sqlite3.Error:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate each third-party file reader
                     detail = reason(exc)
                     counts["failed"] += 1
                     counts["checked"] += 1
@@ -185,9 +187,8 @@ def retry(archive, sources):
                         stop_downloads = True
                     continue
                 counts["checked"] += 1
-                if text.strip() and (
-                    status == "text"
-                    or status == "partial"
+                if status == "text" or (
+                    status == "partial"
                     and row["coverage"]
                     in ("unparsed", "unavailable", "pending", "original", "deferred")
                 ):
@@ -213,6 +214,7 @@ def retry(archive, sources):
 
 def _telegram_reader():
     import asyncio
+
     from .sources import telegram
 
     cred = credentials("telegram")
@@ -276,7 +278,13 @@ def backfill(archive, sources, limit=None, progress=None):
     attempted = 0
     disk_full = False
     for source in sources:
-        totals = dict(saved=0, existing=0, failed=0, deferred=0, unsupported=0)
+        totals = {
+            "saved": 0,
+            "existing": 0,
+            "failed": 0,
+            "deferred": 0,
+            "unsupported": 0,
+        }
         results[source] = totals
         # Release the read transaction before network I/O so concurrent syncs can checkpoint WAL.
         ids = [
@@ -340,7 +348,9 @@ def backfill(archive, sources, limit=None, progress=None):
                         "DELETE FROM file_backfill_failures WHERE record_id=?", (rid,)
                     )
                     totals["saved"] += 1
-                except Exception as exc:
+                except sqlite3.Error:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate each third-party file reader
                     detail = reason(exc)
                     disk_full = isinstance(exc, DiskReserve)
                     stop_source = (

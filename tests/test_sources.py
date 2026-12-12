@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from contextlib import nullcontext
-from unittest.mock import patch, Mock, MagicMock
+from unittest.mock import MagicMock, Mock, patch
 
 from cu_brief.archive import Archive
 from cu_brief.cli import sync
@@ -159,8 +159,8 @@ class ConnectorTests(unittest.TestCase):
         db.execute("INSERT INTO channels VALUES ('previous',1)")
         progress = []
         with (
-            patch("cu_brief.cli.credentials", return_value={}),
-            patch("cu_brief.cli.collect_links") as files,
+            patch("cu_brief.jobs.credentials", return_value={}),
+            patch("cu_brief.jobs.collect_links") as files,
             patch.object(time, "Api", return_value=api),
         ):
             self.assertFalse(sync(self.archive, ["time"], progress=progress.append))

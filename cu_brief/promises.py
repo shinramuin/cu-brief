@@ -11,14 +11,14 @@ _COMMITMENT = re.compile(
     r"напишу|отвечу|сообщу|уточню|узнаю|проверю|посмотрю|приду|подойду|"
     r"схожу|зайду|позвоню|созвонюсь|свяжусь|оплачу|добавлю|"
     r"i(?:['’]ll| will)\s+(?:send|submit|finish|upload|bring|check|prepare|ask|share|deliver|attach|call|confirm|correct))\b",
-    re.I,
+    re.IGNORECASE,
 )
 _UNCERTAIN = re.compile(
     r"\b(?:если|может быть|возможно|наверное|постараюсь|попробую|"
     r"вряд ли|не уверен[а]?|не знаю|не факт|не обещаю|не могу обещать|не смогу|"
     r"передумал[а]?|(?:сказал[аи]?|написал[аи]?|думал[аи]?|спросил[аи]?|считал[аи]?)\s*,?\s*(?:что|когда)|"
     r"if|might|maybe|probably|unless)\b",
-    re.I,
+    re.IGNORECASE,
 )
 _QUOTED = re.compile(
     r'«[^»]*(?:»|$)|“[^”]*(?:”|$)|„[^“]*(?:“|$)|"[^"]*(?:"|$)|`[^`]*(?:`|$)'
@@ -27,7 +27,10 @@ _QUOTED = re.compile(
 
 def promise_text(row):
     raw = re.split(
-        r"^(?:props|metadata|type|hashtags):", row["body"], maxsplit=1, flags=re.M
+        r"^(?:props|metadata|type|hashtags):",
+        row["body"],
+        maxsplit=1,
+        flags=re.MULTILINE,
     )[0]
     fenced = False
     for line in raw.splitlines():
@@ -43,7 +46,7 @@ def promise_text(row):
                 continue
             for match in _COMMITMENT.finditer(visible):
                 if not re.search(
-                    r"\bне\s+(?:\w+\s+){0,2}$", visible[: match.start()], re.I
+                    r"\bне\s+(?:\w+\s+){0,2}$", visible[: match.start()], re.IGNORECASE
                 ):
                     return sentence
     return None
@@ -64,7 +67,9 @@ def _context(archive, row):
         (row["scope"],),
     ).fetchone()
     channel_type = (
-        re.search(r"^type: ([DOIPG])$", channel["body"], re.M) if channel else None
+        re.search(r"^type: ([DOIPG])$", channel["body"], re.MULTILINE)
+        if channel
+        else None
     )
     direct = (
         channel_type[1] == "D"
@@ -82,14 +87,14 @@ def _context(archive, row):
 
 def _evidence(archive, row, offset, limit):
     context, match = _context(archive, row)
-    args = dict(
-        scope=row["scope"],
-        root=row["parent"] or row["key"],
-        promise=row["id"],
-        posted=row["published"],
-        offset=offset,
-        limit=limit,
-    )
+    args = {
+        "scope": row["scope"],
+        "root": row["parent"] or row["key"],
+        "promise": row["id"],
+        "posted": row["published"],
+        "offset": offset,
+        "limit": limit,
+    }
     query = f"""WITH posts AS (
         SELECT id,key,title,kind,published FROM records
         WHERE source='time' AND scope=:scope AND kind IN ('message','reply') AND ({match})

@@ -1,16 +1,16 @@
 """Queryable SQLite archive. Full scans reconcile removals after a clean traversal."""
 
 import os
-import sys
 import re
 import sqlite3
+import sys
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .sync_modes import RETRYABLE_RECORD, known
 from .common import SOURCES, Problem, clean, now, reason, safe_url, stamp
+from .sync_modes import RETRYABLE_RECORD, known
 
 
 def home():
@@ -25,7 +25,11 @@ def home():
     return Path(os.getenv("CU_BRIEF_HOME", Path(base) / "cu-brief")).expanduser()
 
 
-SCHEMA = """
+EMPTY_ATTACHMENT_TEXT = (
+    "coverage='text' AND body='' AND kind IN ('attachment','linked attachment')"
+)
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS records(
  id INTEGER PRIMARY KEY, source TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL,
  kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL,
@@ -33,10 +37,22 @@ CREATE TABLE IF NOT EXISTS records(
  published TEXT NOT NULL, due TEXT NOT NULL, state TEXT NOT NULL, coverage TEXT NOT NULL,
  version TEXT NOT NULL, seen TEXT NOT NULL, UNIQUE(source,scope,key)
 );
+-- Preserve stable external citations without rewriting legacy records or the FTS index.
+-- Only deletions need to persist a high water mark.
+CREATE TABLE IF NOT EXISTS retired_record_id(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), highest INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS remember_retired_id AFTER DELETE ON records BEGIN
+ INSERT INTO retired_record_id VALUES(1,old.id)
+ ON CONFLICT(singleton) DO UPDATE SET highest=excluded.highest WHERE excluded.highest>highest;
+END;
+CREATE INDEX IF NOT EXISTS by_parent ON records(source,parent,scope);
+CREATE INDEX IF NOT EXISTS by_mail_key ON records(key) WHERE source='mail';
 CREATE INDEX IF NOT EXISTS by_scope ON records(source,scope,seen);
 CREATE INDEX IF NOT EXISTS by_due ON records(due);
 CREATE INDEX IF NOT EXISTS by_kind_published ON records(kind,published,state);
 CREATE INDEX IF NOT EXISTS by_incomplete_source ON records(source) WHERE coverage NOT IN ('text','directory');
+CREATE INDEX IF NOT EXISTS by_empty_attachment_text ON records(source) WHERE {EMPTY_ATTACHMENT_TEXT};
 CREATE VIRTUAL TABLE IF NOT EXISTS idx USING fts5(title, body, channel, author, content='records',content_rowid='id');
 CREATE TRIGGER IF NOT EXISTS ins AFTER INSERT ON records BEGIN
  INSERT INTO idx(rowid,title,body,channel,author) VALUES(new.id,new.title,new.body,new.channel,new.author); END;
@@ -73,6 +89,8 @@ class Archive:
                 db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15
             )
             self.db.row_factory = sqlite3.Row
+            # A single CLI/MCP response must see one snapshot across all its queries.
+            self.db.execute("BEGIN")
             return
         folder.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.db = sqlite3.connect(
@@ -89,16 +107,28 @@ class Archive:
     def __exit__(self, *_):
         self.db.close()
 
+    @classmethod
+    def for_query(cls):
+        """Keep first-run initialization, then avoid schema writes on ordinary reads."""
+        path = home() / "archive.sqlite3"
+        return cls(readonly=path.is_file() and path.stat().st_size > 0)
+
     def start(self, source, *, new_only=False, content=None):
         self.db.execute(
             """INSERT INTO runs VALUES(?,?,'running','','')
           ON CONFLICT(source) DO UPDATE SET started=excluded.started,result='running',detail=''""",
             (source, now()),
         )
-        if not new_only:
-            self.db.execute("DELETE FROM issues WHERE source=?", (source,))
         self.db.commit()
         scan = Scan(self, source)
+        if not new_only:
+            # Keep previous gaps visible during a long scan and on an aborted traversal.
+            scan.previous_issues = {
+                (r[0], r[1])
+                for r in self.db.execute(
+                    "SELECT scope,detail FROM issues WHERE source=?", (source,)
+                )
+            }
         scan.new_only = new_only
         scan.content = content
         return scan
@@ -179,24 +209,30 @@ class Archive:
         if not src:
             return []
         source, scope, key, parent = src
+        # A mail thread can cross folders. Other sources stay in the same scope.
+        scope_filter = "" if source == "mail" else "AND scope=:scope"
+        # Separate parent and key probes. An OR here scans the entire channel.
         return [
             dict(r)
             for r in self.db.execute(
                 f"""SELECT {COLUMNS},substr(r.body,1,400) excerpt FROM records r
-             WHERE r.source=? AND (r.scope=? OR r.source='mail') AND r.id!=? AND
-                   (r.parent=? OR (?!='' AND (r.key=? OR r.parent=?)))
-             ORDER BY r.published,r.id LIMIT ? OFFSET ?""",
-                (
-                    source,
-                    scope,
-                    record_id,
-                    key,
-                    parent,
-                    parent,
-                    parent,
-                    max(1, min(200, limit)),
-                    max(0, offset),
-                ),
+                    WHERE r.id!=:id AND r.id IN (
+                        SELECT id FROM records WHERE source=:source {scope_filter}
+                            AND parent IN (:key, :parent)
+                        UNION ALL
+                        SELECT id FROM records WHERE source=:source {scope_filter}
+                            AND key=:parent
+                    )
+                    ORDER BY r.published,r.id LIMIT :limit OFFSET :offset""",
+                {
+                    "source": source,
+                    "scope": scope,
+                    "id": record_id,
+                    "key": key,
+                    "parent": parent or None,
+                    "limit": max(1, min(200, limit)),
+                    "offset": max(0, offset),
+                },
             )
         ]
 
@@ -208,6 +244,7 @@ class Scan:
         self.source = source
         self.tag = uuid.uuid4().hex
         self.problem_count = 0
+        self.previous_issues = set()
         self.on_record = None
         self.content = (
             None  # Explicit desktop/CLI profile, or the reader's existing default.
@@ -216,16 +253,19 @@ class Scan:
 
     def issue(self, scope, detail):
         self.problem_count += 1
+        self.previous_issues.discard((str(scope), detail))
         self.db.execute(
             "INSERT OR IGNORE INTO issues VALUES(?,?,?)", (self.source, scope, detail)
         )
-        self.db.commit()
 
     @contextmanager
     def guard(self, scope):
         try:
             yield
-        except Exception as exc:
+        except sqlite3.Error:
+            # A broken archive must abort the run, including further network reads.
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate individual source scopes
             self.issue(scope, reason(exc))
 
     def put(
@@ -265,8 +305,11 @@ class Scan:
                 )
                 return
         write = self.db.execute(
-            f"""INSERT INTO records AS r(source,scope,key,kind,title,body,url,channel,author,parent,
-             published,due,state,coverage,version,seen) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            f"""INSERT INTO records AS r(id,source,scope,key,kind,title,body,url,channel,author,parent,
+             published,due,state,coverage,version,seen) VALUES(
+             max(coalesce((SELECT max(id) FROM records),0),
+                 coalesce((SELECT highest FROM retired_record_id),0))+1,
+             ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(source,scope,key) DO UPDATE SET
              kind=excluded.kind,title=excluded.title,body=excluded.body,url=excluded.url,
              channel=excluded.channel,author=excluded.author,parent=excluded.parent,published=excluded.published,
@@ -320,7 +363,7 @@ class Scan:
             # ordinary sync may have advanced past our last append-only run.
             values = [int(r[0]) for r in (row, append) if r and r[0]]
             return str(max(values)) if values else None
-        expired = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        expired = (datetime.now(UTC) - timedelta(days=7)).isoformat()
         return None if force or not row or row[1] < expired else row[0]
 
     def complete(self, scope, cursor="", full=True):
@@ -351,8 +394,24 @@ class Scan:
             )
 
     def finish(self, error=""):
+        # Publish the terminal status and its coverage changes as one snapshot.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return self._record_result(error)
+
+    def _record_result(self, error):
         if error:
             self.issue("account", error)
+        elif self.previous_issues:
+            self.db.executemany(
+                "DELETE FROM issues WHERE source=? AND scope=? AND detail=?",
+                (
+                    (self.source, scope, detail)
+                    for scope, detail in self.previous_issues
+                    # A partial traversal cannot vouch for unvisited scopes.
+                    if not self.problem_count or scope == "account"
+                ),
+            )
         # An append-only run leaves historical gaps intact. Its result describes
         # the entries checked in this run, including any recurring issue it observed.
         n = (
@@ -377,5 +436,4 @@ class Scan:
                 self.source,
             ),
         )
-        self.db.commit()
         return not n

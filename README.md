@@ -62,6 +62,8 @@ Use `uv run --frozen cu-brief sync --saved-files --content ocr` to retry failed 
 
 ## Development
 
+The source launcher checks the locked Cargo build on each run. Packaged launchers use the included desktop binary. Keep the release allowlist in `packaging/reader-files.txt` in sync with runtime Python modules and the sign-in script. The bundle tests check completeness and reject redirected files.
+
 ```sh
 uv sync --frozen
 uv run --frozen python -m unittest discover -s tests

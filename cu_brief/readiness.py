@@ -10,15 +10,17 @@ DIRECTIVE = re.compile(
     r"сдайте|сдай|сдать|сда[её]тся|представьте|подготовь(?:те)?|назови(?:те)?|сохрани(?:те)?|"
     r"реализуйте|решите|укажите|покажите|постройте|вычислите|объясните|докажите|"
     r"submit|attach|include|upload|implement|provide|must)\b",
-    re.I,
+    re.IGNORECASE,
 )
 HEADING = re.compile(
     r"^(?:что (?:нужно )?сда(?:ва)?ть|что сда[её]м|what to submit|deliverables|submission requirements)\s*[:.]?\s*$",
-    re.I | re.M,
+    re.IGNORECASE | re.MULTILINE,
 )
-END = re.compile(r"^(?:когда сдавать|сроки сдачи|deadline|due date)\b", re.I | re.M)
+END = re.compile(
+    r"^(?:когда сдавать|сроки сдачи|deadline|due date)\b", re.IGNORECASE | re.MULTILINE
+)
 STRIP_TITLE = re.compile(
-    r"^(?:кейс|дз|задание|проект|case|assignment)\s*\d+[.:\s–-]+", re.I
+    r"^(?:кейс|дз|задание|проект|case|assignment)\s*\d+[.:\s–-]+", re.IGNORECASE
 )
 
 
@@ -32,7 +34,9 @@ def matching_briefs(archive, course, title):
         "SELECT body FROM records WHERE source='lms' AND scope=? AND key='details'",
         ("course/" + course,),
     ).fetchone()
-    link = re.search(r"^timeChannelUrl: (\S+)$", info[0], re.M) if info else None
+    link = (
+        re.search(r"^timeChannelUrl: (\S+)$", info[0], re.MULTILINE) if info else None
+    )
     if not link:
         return []
     uri = urlsplit(link[1])
@@ -103,7 +107,7 @@ def instructions(row):
             "",
             line.strip(),
         ).strip("*• ")
-        if re.match(r"^(?:Вариант|Option)\s+\d+\b", line, re.I):
+        if re.match(r"^(?:Вариант|Option)\s+\d+\b", line, re.IGNORECASE):
             alternatives.append(line)
             continue
         if alternatives:

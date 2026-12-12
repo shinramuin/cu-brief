@@ -59,13 +59,45 @@ class IngestionRecoveryTests(unittest.TestCase):
         self.assertTrue(original_path(self.archive, "time", "group", "file", 1))
         self.assertEqual(self.archive.search("", "time")[0]["coverage"], "unparsed")
         with (
-            patch("cu_brief.cli.credentials", side_effect=AssertionError("network")),
+            patch("cu_brief.jobs.credentials", side_effect=AssertionError("network")),
             patch("cu_brief.extract.ocr", return_value="Recovered worksheet") as ocr,
         ):
             self.assertTrue(parse_saved(self.archive, ["time"], "ocr", None))
             self.assertTrue(parse_saved(self.archive, ["time"], "ocr", None))
         ocr.assert_called_once_with(b"PNG")
         self.assertTrue(self.archive.search("Recovered", "time"))
+
+    def test_offline_parse_replaces_stale_error_with_latest_diagnostic(self):
+        scan = self.archive.start("time", content="ocr")
+        with patch("cu_brief.extract.ocr", side_effect=Problem("OCR unavailable")):
+            attachment(
+                scan,
+                "group",
+                "file",
+                1,
+                "inline-1",
+                "",
+                lambda: b"PNG",
+                mime="image/png",
+            )
+        for result, error, expected in (
+            ("", None, "File contained no extractable text"),
+            (
+                None,
+                Problem("OCR could not decode this file"),
+                "OCR could not decode this file",
+            ),
+        ):
+            with (
+                self.subTest(diagnostic=expected),
+                patch("cu_brief.extract.ocr", return_value=result, side_effect=error),
+            ):
+                self.assertFalse(parse_saved(self.archive, ["time"], "ocr", None))
+            row = self.archive.db.execute(
+                "SELECT body,coverage,state FROM records"
+            ).fetchone()
+            self.assertEqual(tuple(row), (expected, "unparsed", "parse:ocr:image/png"))
+        self.assertTrue(original_path(self.archive, "time", "group", "file", 1))
 
     def test_offline_parse_extracts_an_original_that_was_saved_without_text(self):
         from cu_brief.library import save_original
@@ -79,6 +111,59 @@ class IngestionRecoveryTests(unittest.TestCase):
         )
         self.assertTrue(parse_saved(self.archive, ["handlog"], "text", None))
         self.assertTrue(self.archive.search("Reading list", "handlog"))
+
+    def test_offline_parse_revisits_legacy_empty_file_marked_as_text(self):
+        from cu_brief.library import save_original
+
+        scan = self.archive.start("handlog")
+        for key in ("blank", "readable"):
+            save_original(
+                self.archive, "handlog", "guide", key, 1, "sample.png", b"PNG"
+            )
+            scan.put(
+                "guide",
+                key,
+                "attachment",
+                "sample.png",
+                "Previously indexed text" if key == "readable" else "",
+                coverage="text",
+                version=1,
+                state="parse:all",
+            )
+        scan.finish()
+        before = self.archive.status()["handlog"]["success"]
+        with patch("cu_brief.extract.ocr", return_value="Recovered diagram") as ocr:
+            self.assertTrue(parse_saved(self.archive, ["handlog"], "ocr", None))
+        ocr.assert_called_once_with(b"PNG")
+        self.assertTrue(self.archive.search("Recovered", "handlog"))
+        self.assertTrue(self.archive.search("Previously", "handlog"))
+        self.assertEqual(self.archive.status()["handlog"]["success"], before)
+
+    def test_handlog_reader_never_labels_empty_ocr_output_as_searchable_text(self):
+        from cu_brief.handlog_files import native_text
+
+        with patch("cu_brief.extract.ocr", return_value=""):
+            body, status = native_text("sample.png", b"PNG", "all")
+        self.assertEqual(status, "unparsed")
+        self.assertEqual(body, "File contained no extractable text")
+
+    def test_failed_decoding_does_not_index_pdf_or_video_diagnostics_as_text(self):
+        from cu_brief.handlog_files import native_text
+
+        page = Mock()
+        page.extract_text.return_value = ""
+        with (
+            patch("cu_brief.extract.PdfReader", return_value=Mock(pages=[page])),
+            patch("cu_brief.extract.shutil.which", return_value=None),
+            patch("cu_brief.extract.transcribe", return_value="\n"),
+        ):
+            pdf_body, pdf_status = native_text("scan.pdf", b"%PDF-", "ocr")
+            _, text_only_status = native_text("scan.pdf", b"%PDF-", "text")
+            video_body, video_status = native_text("silent.mp4", b"video", "all")
+        self.assertEqual((pdf_status, video_status), ("unparsed", "unparsed"))
+        self.assertEqual(text_only_status, "deferred")
+        self.assertEqual(pdf_body, "PDF contains no extractable text")
+        self.assertEqual(video_body, "File contained no extractable text")
 
     def test_backfilled_original_can_be_parsed_offline_by_its_mime(self):
         from cu_brief.retry_files import backfill
@@ -157,6 +242,22 @@ class IngestionRecoveryTests(unittest.TestCase):
             (status["improved"], status["failed"], status["deferred"]), (1, 1, 1)
         )
         self.assertTrue(self.archive.search("Recovered", "mail"))
+
+    def test_file_retry_reports_empty_decoder_output(self):
+        from cu_brief.retry_files import retry
+
+        scan = self.archive.start("mail", content="ocr")
+        with patch("cu_brief.extract.ocr", side_effect=Problem("OCR unavailable")):
+            attachment(scan, "folder", "file", 1, "scan.png", "", lambda: b"PNG")
+        with (
+            patch("cu_brief.retry_files.loader", side_effect=AssertionError("network")),
+            patch("cu_brief.extract.ocr", return_value=""),
+        ):
+            status = retry(self.archive, ["mail"])["mail"]
+        self.assertEqual(status["failed"], 1)
+        self.assertEqual(status["first_error"], "File contained no extractable text")
+        self.assertEqual(status["improved"], 0)
+        self.assertTrue(original_path(self.archive, "mail", "folder", "file", 1))
 
     def test_pdf_preserves_other_pages_when_one_page_decoder_fails(self):
         pages = [Mock(), Mock()]
@@ -309,6 +410,7 @@ class IngestionRecoveryTests(unittest.TestCase):
 
     def test_handbook_directory_read_retries_transient_timeout(self):
         from requests import Timeout
+
         from cu_brief.sources import handlog_reader
 
         result = MagicMock()
@@ -370,22 +472,24 @@ class IngestionRecoveryTests(unittest.TestCase):
         self.assertTrue(original_path(self.archive, "time", "class", "post/file/f", 3))
 
     def test_mail_rejects_overlapping_pages(self):
-        with patch.object(
-            mail,
-            "model",
-            side_effect=[
-                {
-                    "message": [{"mid": "1"}, {"mid": "2"}],
-                    "details": {"has-more": True},
-                },
-                {
-                    "message": [{"mid": "2"}, {"mid": "3"}],
-                    "details": {"has-more": False},
-                },
-            ],
+        with (
+            patch.object(
+                mail,
+                "model",
+                side_effect=[
+                    {
+                        "message": [{"mid": "1"}, {"mid": "2"}],
+                        "details": {"has-more": True},
+                    },
+                    {
+                        "message": [{"mid": "2"}, {"mid": "3"}],
+                        "details": {"has-more": False},
+                    },
+                ],
+            ),
+            self.assertRaisesRegex(Problem, "repeated"),
         ):
-            with self.assertRaisesRegex(Problem, "repeated"):
-                list(mail.messages(Mock(), {}, "1"))
+            list(mail.messages(Mock(), {}, "1"))
 
     def test_time_history_rejects_an_inconsistent_page(self):
         api = Mock()

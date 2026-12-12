@@ -4,7 +4,7 @@ let
   desktopLibs = with pkgs; [ vulkan-loader wayland libxkbcommon libX11 libXcursor libXi libXrandr libxcb ];
 in pkgs.rustPlatform.buildRustPackage {
   pname = "cu-brief-desktop";
-  version = "0.1.2";
+  version = "0.1.3";
   src = lib.cleanSourceWith {
     src = ./.;
     filter = path: type: baseNameOf path != "target" && lib.cleanSourceFilter path type;

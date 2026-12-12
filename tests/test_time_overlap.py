@@ -1,8 +1,8 @@
-from cu_brief import locking as fcntl
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from cu_brief import locking as fcntl
 from cu_brief.archive import Archive
 from cu_brief.cli import sync
 from cu_brief.sources import time
@@ -59,8 +59,8 @@ class TimeOverlapTest(unittest.TestCase):
         with (
             patch.object(time, "Api", return_value=api),
             patch.object(time.time, "time", return_value=1796745600),
-            patch("cu_brief.cli.credentials", return_value={}),
-            patch("cu_brief.cli.collect_links", return_value={}),
+            patch("cu_brief.jobs.credentials", return_value={}),
+            patch("cu_brief.jobs.collect_links", return_value={}),
         ):
             return sync(
                 self.archive,
