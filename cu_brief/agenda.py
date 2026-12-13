@@ -6,22 +6,12 @@ from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cache
 from pathlib import Path
-from typing import Literal, get_args
+from typing import get_args
 from zoneinfo import ZoneInfo
 
 from .attention import CLOSED
 from .calendar_time import ZONE, instant, interval
-from .common import Problem
-
-AgendaView = Literal["all", "events", "deadlines", "assessments"]
-DisplayZone = Literal[
-    "desktop",
-    "Europe/Moscow",
-    "UTC",
-    "Europe/London",
-    "Asia/Yekaterinburg",
-    "Asia/Novosibirsk",
-]
+from .common import AgendaView, DisplayZone, Problem
 
 _ROOM = r"[A-ZА-ЯЁ]\d{2,4}"
 _LOCATION_SUFFIX = re.compile(

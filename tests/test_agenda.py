@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime
+from importlib.resources import files
 from pathlib import Path
 from unittest.mock import patch
 
@@ -297,6 +298,9 @@ class StudyAgendaTest(unittest.TestCase):
                 "CU_BRIEF_HOME": str(self.root),
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONPATH": "",
+                # -S hides the tzdata package. Supply just its IANA database
+                # to the isolated process, including on hosts with no system copy.
+                "PYTHONTZPATH": str(files("tzdata").joinpath("zoneinfo")),
             },
         ):
             before = self.db.total_changes

@@ -10,12 +10,10 @@ import time
 from pathlib import Path
 from typing import get_args
 
-from .agenda import AgendaView, DisplayZone
 from .archive import VISIBLE_RECORD, Archive
-from .attention import brief
 from .auth import connect
 from .catalog import View
-from .common import SOURCES, reason
+from .common import SOURCES, AgendaView, DisplayZone, ReviewSource, reason
 from .file_filters import FileType
 from .jobs import (
     check_day,
@@ -28,7 +26,6 @@ from .jobs import (
     sync,
     sync_thread,
 )
-from .message_review import ReviewSource
 from .progress import StopRequested, desktop_control
 from .sync_modes import PROFILES
 from .time_chats import Category
@@ -63,6 +60,8 @@ def atomic_text(path, text):
 
 
 def job(a, args):
+    from .attention import brief
+
     ok = sync(a, args.source, args.full)
     output = brief(a, args.days)
     atomic_text(a.folder / "brief.md", output)
@@ -408,13 +407,14 @@ def main():
             server.run(transport="stdio")
             return 0
         if args.cmd == "scores":
-            from .agenda import with_open_work
             from .standing import scorebook
 
             archive = Archive(readonly=True)
             with contextlib.closing(archive.db):
                 result = scorebook(archive, args.course)
                 if args.with_work or args.work_offset:
+                    from .agenda import with_open_work
+
                     result = with_open_work(
                         archive,
                         result,
@@ -653,6 +653,8 @@ def main():
             elif args.cmd == "related":
                 dump(a.related(args.id, args.offset))
             elif args.cmd == "brief":
+                from .attention import brief
+
                 report = brief(a, args.days)
                 if args.save:
                     atomic_text(a.folder / "brief.md", report)

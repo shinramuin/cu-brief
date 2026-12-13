@@ -3,12 +3,11 @@
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from .agenda import AgendaView, DisplayZone
 from .archive import Archive
 from .attention import attention
 from .catalog import View
+from .common import AgendaView, DisplayZone, ReviewSource
 from .file_filters import FileType
-from .message_review import ReviewSource
 from .time_chats import Category
 
 server = FastMCP(

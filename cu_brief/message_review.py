@@ -1,15 +1,14 @@
 """A rolling review of possible requests in saved messages, with evidence."""
 
 from datetime import UTC, datetime, timedelta
-from typing import Literal, get_args
+from typing import get_args
 
 from .agenda import source_status
 from .archive import VISIBLE_RECORD
 from .attention import CLOSED, RECENT_MESSAGE_IDS, message_bounds, message_evidence
 from .calendar_time import instant
-from .common import Problem, safe_url
+from .common import Problem, ReviewSource, safe_url
 
-ReviewSource = Literal["all", "lms", "time", "mail", "telegram"]
 _SOURCES = get_args(ReviewSource)[1:]
 _SKIP = CLOSED | {"own", "failed"}
 _SQL = f"""SELECT r.id,r.source,r.kind,r.state,r.title,r.author,r.channel,

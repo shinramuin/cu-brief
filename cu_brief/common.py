@@ -4,11 +4,24 @@ import json
 import os
 import re
 from datetime import UTC, date, datetime
+from typing import Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from .progress import checkpoint
 
 SOURCES = ("lms", "time", "telegram", "yandex", "mail", "handlog")
+# Parsing offline CLI options must not initialize a calendar or timezone database.
+AgendaView = Literal["all", "events", "deadlines", "assessments"]
+ReviewSource = Literal["all", "lms", "time", "mail", "telegram"]
+DisplayZone = Literal[
+    "desktop",
+    "Europe/Moscow",
+    "UTC",
+    "Europe/London",
+    "Asia/Yekaterinburg",
+    "Asia/Novosibirsk",
+]
+
 PROXY = os.environ.get("CU_PROXY", "")
 LMS_HOSTS = {"my.cu.ru", "my.centraluniversity.ru"}
 TIME = "https://time.cu.ru"

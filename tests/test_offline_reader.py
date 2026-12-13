@@ -21,13 +21,15 @@ class OfflineReaderTest(unittest.TestCase):
                 )
             finally:
                 archive.db.close()
-            # Run from source, without importing site packages into this new process.
+            # Simulate a host without a system zoneinfo database (e.g. Windows).
+            # A local record needs neither the calendar nor any site packages.
             result = subprocess.run(
                 [sys.executable, "-S", "-m", "cu_brief.cli", "entry", "1"],
                 cwd=Path(__file__).resolve().parents[1],
                 env={
                     **os.environ,
                     "PYTHONPATH": "",
+                    "PYTHONTZPATH": "",
                     "PYTHONIOENCODING": "utf-8",
                     "CU_BRIEF_HOME": folder,
                 },
