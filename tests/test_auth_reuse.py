@@ -1,5 +1,6 @@
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from cu_brief import auth
@@ -7,6 +8,44 @@ from cu_brief.common import Problem
 
 
 class SessionReuseTest(unittest.TestCase):
+    def test_direct_nixos_launch_prefers_native_node_and_preserves_other_platforms(
+        self,
+    ):
+        import playwright
+
+        bundled = (
+            Path(playwright.__file__).parent
+            / "driver"
+            / ("node.exe" if os.name == "nt" else "node")
+        )
+        native = str(Path("native") / "bin" / "node")
+        for platform, marker, found, expected in (
+            ("linux", True, native, native),
+            ("linux", False, native, str(bundled)),
+            ("darwin", True, native, str(bundled)),
+            ("win32", True, native, str(bundled)),
+            ("linux", True, None, str(bundled)),
+        ):
+            with (
+                self.subTest(platform=platform, marker=marker, found=found),
+                patch.dict(
+                    os.environ, {"PLAYWRIGHT_NODEJS_PATH": "", "CU_CHROME": "browser"}
+                ),
+                patch.object(auth.sys, "platform", platform),
+                patch.object(
+                    Path,
+                    "is_file",
+                    lambda p, present=marker: (
+                        present if p == Path("/etc/NIXOS") else p == bundled
+                    ),
+                ),
+                patch.object(auth.shutil, "which", return_value=found),
+                patch("subprocess.Popen", side_effect=PermissionError) as spawn,
+            ):
+                with self.assertRaises(PermissionError):
+                    auth._browser_signin(["mail"], progress=lambda *_: None)
+                self.assertEqual(spawn.call_args.args[0][0], expected)
+
     def test_browser_signin_honors_playwright_node_override(self):
         runtime = "/native-runtime/node"
         with (
@@ -23,7 +62,7 @@ class SessionReuseTest(unittest.TestCase):
             patch.object(
                 auth,
                 "verify_session",
-                side_effect=lambda source, data: source == "time",
+                side_effect=lambda source, data, *, pull: source == "time" and pull,
             ),
             patch.object(auth, "_browser_signin") as browser,
         ):
@@ -105,7 +144,7 @@ class SessionReuseTest(unittest.TestCase):
             patch.object(auth, "_browser_signin") as browser,
         ):
             auth.university("yandex")
-        verify.assert_called_once_with("mail", {"cookie": "stored"})
+        verify.assert_called_once_with("mail", {"cookie": "stored"}, pull=True)
         browser.assert_not_called()
 
     def test_lms_catalog_endpoint_fallback_requires_identity(self):

@@ -21,7 +21,10 @@ def stage_reader(source, dest):
         if (
             relative.anchor
             or ".." in relative.parts
-            or relative.suffix not in (".py", ".cjs")
+            or (
+                relative.suffix not in (".py", ".cjs", ".sql")
+                and line not in {"assessment_terms.json", "file_formats.json"}
+            )
         ):
             raise ValueError(f"Invalid reader manifest entry: {line}")
         path = source / relative

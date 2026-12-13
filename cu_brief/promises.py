@@ -139,8 +139,8 @@ def promise_evidence(archive, record_id, *, offset=0, limit=20):
     if offset < 0 or not 1 <= limit <= 100:
         raise ValueError("Invalid evidence page")
     row = archive.db.execute(
-        """SELECT id,key,scope,parent,channel,published,body FROM records
-        WHERE id=? AND source='time' AND state='own' AND kind IN ('message','reply')""",
+        f"""SELECT id,key,scope,parent,channel,published,body FROM records r
+        WHERE id=? AND {VISIBLE_RECORD} AND source='time' AND state='own' AND kind IN ('message','reply')""",
         (record_id,),
     ).fetchone()
     if not row or not promise_text(row):

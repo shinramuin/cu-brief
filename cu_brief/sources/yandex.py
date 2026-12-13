@@ -6,20 +6,21 @@ import hashlib
 import mimetypes
 from datetime import datetime, timedelta
 from urllib.parse import quote, urlsplit
-from zoneinfo import ZoneInfo
 
 import recurring_ical_events
 from defusedxml import ElementTree as ET
 from icalendar import Calendar
 
 from ..auth import save
-from ..common import YANDEX, Api, Problem, checked, same_origin, session, stamp
+from ..common import YANDEX, Api, Problem, checked, render, same_origin, session, stamp
 from ..extract import attachment
 from ..file_io import max_bytes
-from ..sync_modes import known, pending_downloads
+from ..progress import track
+from . import calendar_agenda as agenda
+from . import calendar_checks as checks
 
 NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
-ZONE = ZoneInfo("Europe/Moscow")
+ZONE = agenda.ZONE
 FEED_HOSTS = {
     "calendar.yandex.ru",
     "calendar.yandex.com",
@@ -59,6 +60,8 @@ def setup():
 
 
 def validate_feed(url):
+    if not isinstance(url, str):
+        raise Problem(checks.INCOMPLETE)
     u = urlsplit(url)
     if u.scheme != "https" or u.hostname not in FEED_HOSTS or u.username or u.password:
         raise Problem("Expected an HTTPS Yandex Calendar export link")
@@ -89,6 +92,20 @@ def props(response):
             yield propstat.find("d:prop", NS)
 
 
+def resources(responses):
+    """A missing or repeated href would collapse separate records to one key."""
+    seen = set()
+    for response in responses:
+        href = response.findtext("d:href", "", NS)
+        if not href.strip():
+            raise Problem(checks.INCOMPLETE)
+        path = same_origin(YANDEX, href)
+        if path in seen:
+            raise Problem(checks.INCOMPLETE)
+        seen.add(path)
+        yield href, response
+
+
 def propfind(api, path, depth, fields):
     body = f'<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>{fields}</d:prop></d:propfind>'
     return request_xml(api, "PROPFIND", path, depth, body)
@@ -109,11 +126,13 @@ def calendars(api, user):
         )
     result = {}
     for h in homes:
-        for response in propfind(api, h, 1, "<d:resourcetype/><d:displayname/>"):
-            for p in props(response):
+        listing = propfind(api, h, 1, "<d:resourcetype/><d:displayname/>")
+        for href, response in resources(listing):
+            fields = list(props(response))
+            if not any(p.find("d:resourcetype", NS) is not None for p in fields):
+                raise Problem(checks.INCOMPLETE)
+            for p in fields:
                 if p.find("d:resourcetype/c:calendar", NS) is not None:
-                    href = response.findtext("d:href", "", NS)
-                    same_origin(YANDEX, href)
                     result[href] = (
                         p.findtext("d:displayname", "", NS) or "Yandex Calendar"
                     )
@@ -122,51 +141,94 @@ def calendars(api, user):
     return result
 
 
-def event_date(component, field):
+def _today():
+    return datetime.now(ZONE).date()
+
+
+def event_date(component, field, *, floating=False):
     v = component.get(field)
     if v is None or not hasattr(v, "dt"):
         return None
     d = v.dt
-    if isinstance(d, datetime) and not d.tzinfo:
+    if not floating and isinstance(d, datetime) and not d.tzinfo:
         d = d.replace(tzinfo=ZONE)
     return d
 
 
 def calendar_link(event):
     d = event_date(event, "DTSTART") or event_date(event, "DUE")
+    if isinstance(d, datetime):
+        d = d.astimezone(ZONE)
     return "https://calendar.yandex.ru/day" + ("?date=" + stamp(d)[:10] if d else "")
 
 
 def parse(scan, scope, raw, name, resource=""):
-    if getattr(scan, "new_only", False):
-        # A feed can be fetched as a single unit. Include the day because the
-        # recurrence window moves even when the server returns identical bytes.
-        cursor_key = f"ics/{scope}/{resource}"
-        digest = hashlib.sha256(
-            raw.encode() if isinstance(raw, str) else raw
-        ).hexdigest()
-        version = f"{datetime.now(ZONE).date()}/{digest}"
-        previous = scan.db.execute(
-            "SELECT cursor FROM new_entry_cursors WHERE source=? AND scope=?",
+    # A feed is a single unit. Use one day for both cache identity and
+    # expansion, even if a large download finishes around midnight.
+    day = _today()
+    cursor_key = f"ics/{scope}/{resource}"
+    digest = hashlib.sha256(raw.encode() if isinstance(raw, str) else raw)
+    digest.update(("\0" + str(name)).encode())
+    version = f"{agenda.FORMAT}/{day}/{digest.hexdigest()}"
+    previous = scan.db.execute(
+        "SELECT cursor FROM new_entry_cursors WHERE source=? AND scope=?",
+        (scan.source, cursor_key),
+    ).fetchone()
+    if scan.new_only and previous and previous[0] == version:
+        return
+    if previous:
+        # If B is interrupted after updating records, returning to A must
+        # reapply A even when its original digest still matches the server.
+        scan.db.execute(
+            "DELETE FROM new_entry_cursors WHERE source=? AND scope=?",
             (scan.source, cursor_key),
-        ).fetchone()
-        if previous and previous[0] == version:
-            return
-        issues = scan.problem_count
-        _parse(scan, scope, raw, name, resource)
-        if issues == scan.problem_count:
+        )
+    issues = scan.problem_count
+    _parse(scan, scope, raw, name, resource, day)
+    if issues == scan.problem_count:
+        if scan.new_only:
             scan.db.execute(
                 "INSERT OR REPLACE INTO new_entry_cursors VALUES(?,?,?)",
                 (scan.source, cursor_key, version),
             )
-        return
-    _parse(scan, scope, raw, name, resource)
+        else:
+            scan.calendar_cursors.setdefault(scope, {})[cursor_key] = version
 
 
-def _parse(scan, scope, raw, name, resource):
-    cal = Calendar.from_ical(raw)
-    if cal.name != "VCALENDAR":
-        raise Problem("Expected VCALENDAR")
+def _stored_components(scan, scope, resource):
+    if not scan.new_only:
+        return set()
+    # Every old iCalendar component used to need two separate database reads.
+    # Exclude incomplete files in the same scope so they still get a retry.
+    return {
+        row[0]
+        for row in scan.db.execute(
+            """SELECT key FROM records WHERE source='yandex' AND scope=? AND key GLOB ?
+           AND kind IN ('calendar entry','calendar task')
+           EXCEPT SELECT parent FROM records WHERE source='yandex' AND scope=?
+           AND key GLOB ? AND kind='attachment' AND coverage IN ('unavailable','pending')""",
+            (scope, resource + "/*", scope, resource + "/*"),
+        )
+    }
+
+
+def _property(key, value):
+    # to_ical drops the timezone parameter. A wall-time subtraction gives an
+    # incorrect duration over a clock change, so preserve both UTC offsets.
+    if key in ("DTSTART", "DTEND", "DUE") and value.params.get("TZID"):
+        return stamp(value.dt)
+    return (
+        value.to_ical().decode(errors="replace") if hasattr(value, "to_ical") else value
+    )
+
+
+def _parse(scan, scope, raw, name, resource, day):
+    try:
+        cal = Calendar.from_ical(raw)
+    except (ValueError, TypeError):
+        raise Problem(checks.INVALID) from None
+    before = scan.problem_count
+    components = checks.components(cal)
     name = str(cal.get("X-WR-CALNAME") or name)
 
     def key(e):
@@ -182,7 +244,7 @@ def _parse(scan, scope, raw, name, resource):
     def text(e):
         # Serialize unfolded properties, including locations, attendees, alarms, and recurrence rules.
         return "\n".join(
-            f"{k}: {v.to_ical().decode(errors='replace') if hasattr(v, 'to_ical') else v}"
+            f"{k}: {_property(k, v)}"
             for k, v in e.property_items()
             if k not in ("BEGIN", "END", "ATTACH")
         )
@@ -190,13 +252,12 @@ def _parse(scan, scope, raw, name, resource):
     repeating_tasks = {
         str(e["UID"]) for e in cal.walk("VTODO") if e.get("RRULE") or e.get("RDATE")
     }
-    for e in cal.walk():
-        if e.name not in {"VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY"}:
-            continue
-        if known(scan, scope, key(e)) and not pending_downloads(scan, scope, key(e)):
+    existing = _stored_components(scan, scope, resource)
+    for e in components:
+        if key(e) in existing:
             continue
         title = str(e.get("SUMMARY") or e.name)
-        due = event_date(e, "DUE")
+        due = event_date(e, "DUE", floating=True)
         mode = (
             "calendar task"
             if e.name == "VTODO" and str(e["UID"]) not in repeating_tasks
@@ -265,44 +326,128 @@ def _parse(scan, scope, raw, name, resource):
                     parent=key(e),
                     coverage="unparsed",
                 )
-    today = datetime.now(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
-    for e in recurring_ical_events.of(cal).between(
-        today - timedelta(days=1), today + timedelta(days=91)
-    ):
-        occurrence = "occurrence/" + key(e) + "/" + stamp(event_date(e, "DTSTART"))
-        if known(scan, scope, occurrence):
-            continue
-        scan.put(
-            scope,
-            occurrence,
-            "event",
-            str(e.get("SUMMARY") or "Event"),
-            text(e),
-            calendar_link(e),
-            channel=name,
-            due=event_date(e, "DTSTART"),
-            state=str(e.get("STATUS", "")).lower(),
+    today = datetime.combine(day, datetime.min.time(), ZONE)
+    first, until = today - timedelta(days=1), today + timedelta(days=91)
+
+    def occurrence(event, field, kind, fallback):
+        # Keep the original key convention for existing citations. Floating
+        # date-times themselves must follow the selected display timezone.
+        due = event_date(event, field)
+        return agenda.Occurrence(
+            "occurrence/" + key(event) + "/" + stamp(due),
+            kind,
+            str(event.get("SUMMARY") or fallback),
+            text(event),
+            calendar_link(event),
+            stamp(event_date(event, field, floating=True)),
+            str(event.get("STATUS", "")).lower(),
         )
+
+    dates = [
+        occurrence(e, "DTSTART", "event", "Event")
+        for e in recurring_ical_events.of(cal).between(first, until)
+    ]
     if repeating_tasks:
         for e in recurring_ical_events.of(cal, components=("VTODO",)).between(
-            today - timedelta(days=1), today + timedelta(days=91)
+            first, until
         ):
             if str(e["UID"]) in repeating_tasks:
-                due = event_date(e, "DUE") or event_date(e, "DTSTART")
-                occurrence = "occurrence/" + key(e) + "/" + stamp(due)
-                if known(scan, scope, occurrence):
-                    continue
-                scan.put(
-                    scope,
-                    occurrence,
-                    "calendar task",
-                    str(e.get("SUMMARY") or "Task"),
-                    text(e),
-                    calendar_link(e),
-                    channel=name,
-                    due=due,
-                    state=str(e.get("STATUS", "")).lower(),
+                field = "DUE" if "DUE" in e else "DTSTART"
+                dates.append(occurrence(e, field, "calendar task", "Task"))
+    agenda.publish(
+        scan,
+        scope,
+        name,
+        dates,
+        first.date(),
+        until.date(),
+        resource=resource,
+        complete=before == scan.problem_count,
+    )
+
+
+def _web_layers(scan, api, config, docs):
+    from ..yandex_web import model
+
+    snapshot = next(
+        (doc["get-user-layers"] for doc in docs if "get-user-layers" in doc), None
+    )
+    if snapshot is not None:
+        try:
+            layers = checks.layers(snapshot)
+        except Problem:
+            pass
+        else:
+            # A bootstrap payload may be abbreviated. Confirm missing layers
+            # through the account model before removing their saved events.
+            scopes = {"layer/" + str(row["id"]) for row in layers}
+            if scan.new_only or all(
+                row[0] in scopes
+                for row in scan.db.execute(
+                    "SELECT DISTINCT scope FROM records WHERE source='yandex' AND scope LIKE 'layer/%'"
                 )
+            ):
+                return layers
+    return checks.layers(model(api, config, "get-user-layers", {}))
+
+
+def _shared_calendar(scan, api, config, scope, layer):
+    from ..yandex_web import model
+
+    day = datetime.now(ZONE).date()
+    first, end = day - timedelta(days=365), day + timedelta(days=365)
+    start = first
+    dates = []
+    while start < end:
+        until = min(end, start + timedelta(days=28))
+        result = model(
+            api,
+            config,
+            "get-events",
+            {
+                "layerId": layer["id"],
+                "showDeclined": True,
+                "limitAttendees": False,
+                "from": str(start),
+                "to": str(until),
+            },
+        )
+        for event in checks.shared_events(result):
+            identifier = str(event["id"])
+            key = identifier + "/" + str(event["start"])
+            dates.append(
+                agenda.Occurrence(
+                    key,
+                    "event",
+                    str(event.get("name") or "Event"),
+                    render(event),
+                    "https://calendar.yandex.ru/event/" + identifier,
+                    stamp(event["start"]),
+                    str(event.get("status", "")).lower(),
+                )
+            )
+        start = until
+    agenda.publish(
+        scan,
+        scope,
+        layer["name"],
+        dates,
+        day - timedelta(days=1) if scan.new_only else first,
+        end,
+    )
+    if not scan.new_only:
+        # Discovery is bounded. Only reconcile events whose start was
+        # actually in the requested date range in Moscow.
+        scan.db.execute(
+            """UPDATE records SET seen=? WHERE source='yandex' AND scope=? AND seen!=?
+               AND (kind!='event' OR coalesce(date(due,'+3 hours') NOT BETWEEN ? AND ?,1))""",
+            (scan.tag, scope, scan.tag, str(first), str(end - timedelta(days=1))),
+        )
+        scan.complete(scope)
+    scan.issue(
+        scope,
+        "Shared Calendar date-range view covers the previous and next 365 days. Connect via CalDAV for the full collection",
+    )
 
 
 def sync_web(scan, creds):
@@ -311,18 +456,9 @@ def sync_web(scan, creds):
     api = Api(BASE["yandex"], creds)
     try:
         config, docs = bootstrap(api)
-        layers = next(
-            (
-                doc["get-user-layers"]["layers"]
-                for doc in docs
-                if "get-user-layers" in doc
-            ),
-            None,
-        )
-        if layers is None:
-            layers = model(api, config, "get-user-layers", {})["layers"]
+        layers = _web_layers(scan, api, config, docs)
         scopes = set()
-        for layer in layers:
+        for layer in track("calendars", layers):
             scope = "layer/" + str(layer["id"])
             scopes.add(scope)
             with scan.guard(scope):
@@ -334,7 +470,9 @@ def sync_web(scan, creds):
                         config,
                         "do-obtain-layer-private-token",
                         {"id": layer["id"]},
-                    )["token"]
+                    ).get("token")
+                    if not isinstance(token, str) or not token.strip():
+                        raise Problem(checks.INCOMPLETE)
                     with api.request(
                         "GET",
                         "/export/ics.xml",
@@ -344,46 +482,7 @@ def sync_web(scan, creds):
                     if previous == scan.problem_count:
                         scan.complete(scope)
                 else:
-                    # Shared layers can expose only a date-range view through the web client.
-                    day = datetime.now(ZONE).date()
-                    start = day - timedelta(days=365)
-                    end = day + timedelta(days=365)
-                    while start < end:
-                        until = min(end, start + timedelta(days=28))
-                        result = model(
-                            api,
-                            config,
-                            "get-events",
-                            {
-                                "layerId": layer["id"],
-                                "showDeclined": True,
-                                "limitAttendees": False,
-                                "from": str(start),
-                                "to": str(until),
-                            },
-                        )
-                        for e in result["events"]:
-                            from ..common import render
-
-                            id = str(e["id"])
-                            if known(scan, scope, id + "/" + str(e.get("start", ""))):
-                                continue
-                            scan.put(
-                                scope,
-                                id + "/" + str(e.get("start", "")),
-                                "event",
-                                e.get("name") or "Event",
-                                render(e),
-                                "https://calendar.yandex.ru/event/" + id,
-                                channel=layer["name"],
-                                due=e.get("start"),
-                            )
-                        start = until
-                    scan.complete(scope)
-                    scan.issue(
-                        scope,
-                        "Shared Calendar date-range view covers the previous and next 365 days. Connect via CalDAV for the full collection",
-                    )
+                    _shared_calendar(scan, api, config, scope, layer)
         if not scan.problem_count and not getattr(scan, "new_only", False):
             for (scope,) in list(
                 scan.db.execute(
@@ -401,13 +500,19 @@ def sync(scan, creds, full=False):
         return sync_web(scan, creds)
     scopes = set()
     if "feeds" in creds:
-        for i, url in enumerate(creds["feeds"], 1):
+        feeds = creds["feeds"]
+        if not isinstance(feeds, list) or not feeds:
+            raise Problem(checks.INCOMPLETE)
+        for url in feeds:
+            validate_feed(url)
+        if len(set(feeds)) != len(feeds):
+            raise Problem(checks.INCOMPLETE)
+        for i, url in enumerate(track("calendars", feeds), 1):
             # The URL may contain a private subscription token. Store only an opaque identifier.
             scope = "feed/" + hashlib.sha256(url.encode()).hexdigest()[:20]
             scopes.add(scope)
             with scan.guard(scope):
                 previous = scan.problem_count
-                validate_feed(url)
                 with (
                     session() as http,
                     checked(
@@ -420,16 +525,19 @@ def sync(scan, creds, full=False):
     else:
         api = dav_client(creds)
         try:
-            for href, name in calendars(api, creds["username"]).items():
+            for href, name in track(
+                "calendars", calendars(api, creds["username"]).items()
+            ):
                 scope = "calendar/" + hashlib.sha256(href.encode()).hexdigest()[:20]
                 scopes.add(scope)
                 with scan.guard(scope):
                     report = '<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>'
                     previous = scan.problem_count
-                    for r in request_xml(api, "REPORT", href, 1, report):
-                        resource = hashlib.sha256(
-                            r.findtext("d:href", "", NS).encode()
-                        ).hexdigest()[:20]
+                    listing = request_xml(api, "REPORT", href, 1, report)
+                    current = set()
+                    for path, r in resources(listing):
+                        resource = hashlib.sha256(path.encode()).hexdigest()[:20]
+                        current.add(resource)
                         with scan.guard(scope + "/" + resource):
                             content = next(
                                 (
@@ -445,6 +553,15 @@ def sync(scan, creds, full=False):
                                 )
                             parse(scan, scope, content, name, resource)
                     if previous == scan.problem_count:
+                        if scan.new_only:
+                            day = datetime.now(ZONE).date()
+                            agenda.missing_resources(
+                                scan,
+                                scope,
+                                current,
+                                day - timedelta(days=1),
+                                day + timedelta(days=91),
+                            )
                         scan.complete(scope)
         finally:
             api.http.close()

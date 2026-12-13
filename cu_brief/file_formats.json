@@ -1,0 +1,11 @@
+{
+  "pdf": ["pdf"],
+  "documents": ["doc", "docx", "odt", "rtf", "txt", "md", "markdown", "tex", "epub", "html", "htm"],
+  "slides": ["ppt", "pptx", "odp", "key"],
+  "tables": ["xls", "xlsx", "xlsm", "ods", "csv", "tsv", "numbers"],
+  "code": ["ipynb", "py", "r", "sql", "js", "ts", "java", "kt", "cpp", "c", "cs", "rs", "go", "jl", "scala", "sh"],
+  "archives": ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"],
+  "images": ["jpg", "jpeg", "png", "gif", "webp", "svg", "heic", "tif", "tiff", "bmp", "avif"],
+  "media": ["mp4", "m4v", "avi", "mkv", "webm", "mov", "mpeg", "mp3", "m4a", "aac", "wav", "opus", "flac", "ogg", "oga"],
+  "calendars": ["ics", "ical", "ifb"]
+}

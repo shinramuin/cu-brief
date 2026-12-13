@@ -20,7 +20,7 @@ impl Ui {
             } else {
                 self.border
             },
-            [7, 11],
+            if self.short_labels { [6, 6] } else { [7, 11] },
             Length::Shrink,
         )
     }
@@ -90,7 +90,7 @@ impl Ui {
             .font(self.font())
             .size(self.size(14))
             .style(self.input_style());
-        let input = container(input).id(container::Id::new("editable-field-bounds"));
+        let input = crate::keyboard::editable(input);
         let mut field = column![
             row![
                 self.swatch(self.ink(k), 20, 20),
@@ -409,6 +409,7 @@ impl Ui {
         let opts = [
             (Start::Day, page_name(Page::Day, l)),
             (Start::Assessments, page_name(Page::Assessments, l)),
+            (Start::Archive, page_name(Page::Archive, l)),
             (Start::Sources, page_name(Page::Sources, l)),
         ];
         let mut c = column![
@@ -549,6 +550,17 @@ impl Ui {
                 .spacing(5)
                 .wrap()
             ),
+            self.field(
+                l.t("Начало недели в «Аттестациях»", "First day in Assessments"),
+                self.choices(
+                    d.sunday_first,
+                    &[
+                        (false, l.t("Понедельник", "Monday")),
+                        (true, l.t("Воскресенье", "Sunday"))
+                    ],
+                    Edit::SundayFirst
+                )
+            ),
             self.body(
                 l.t(
                     "События на весь день сохраняют календарную дату.",
@@ -573,7 +585,7 @@ impl Ui {
         let timer = self.field(
             l.t(
                 "Проверять изменения в локальном архиве",
-                "Reread the local archive",
+                "Check for local archive changes",
             ),
             self.choices(p.reread_secs, &intervals, Edit::Interval),
         );
@@ -752,7 +764,11 @@ impl Ui {
         let can_save = dirty && ed.draft.validate().is_ok();
         let save = self.press(
             self.bold(
-                l.t("Сохранить изменения", "Save changes"),
+                if self.short_labels {
+                    l.t("Сохранить", "Save")
+                } else {
+                    l.t("Сохранить изменения", "Save changes")
+                },
                 14,
                 if can_save { self.text } else { self.muted },
             ),
@@ -778,7 +794,12 @@ impl Ui {
         ]
         .spacing(6)
         .wrap();
-        let title = self.heading(page_name(Page::Settings, l), 32, self.text, 1);
+        let title = self.heading(
+            page_name(Page::Settings, l),
+            self.title_size.min(32),
+            self.text,
+            1,
+        );
         let head: E = if width > 770. * f32::from(self.device.text) / 100. {
             row![container(title).width(Length::Fill), actions]
                 .align_y(Alignment::Center)
@@ -819,8 +840,11 @@ impl Ui {
             Section::Data => self.data_preferences(app),
             Section::Transfer => self.transfer(app),
         };
-        let mut form =
-            column![self.heading(section.title(l), 22, self.text, 2), form].spacing(self.gap(16.));
+        let mut form = column![
+            self.heading(section.title(l), self.title_size.min(22), self.text, 2),
+            form
+        ]
+        .spacing(self.gap(16.));
         if section != Section::Transfer || ed.device_transfer {
             form = form.push(self.line()).push(self.link(
                 l.t("Сбросить этот раздел", "Reset this section"),
@@ -847,10 +871,14 @@ impl Ui {
         let mut content = column![banner].spacing(self.gap(12.));
         let recover = keyboard::control(
             button(
-                text(l.t(
-                    "Восстановить оформление по умолчанию · F9",
-                    "Restore default appearance · F9",
-                ))
+                text(if self.short_labels {
+                    l.t("Сбросить вид · F9", "Reset look · F9")
+                } else {
+                    l.t(
+                        "Восстановить оформление по умолчанию · F9",
+                        "Restore default appearance · F9",
+                    )
+                })
                 .size(13)
                 .font(Font::with_name("Inter"))
                 .color(Color::WHITE),
@@ -869,6 +897,7 @@ impl Ui {
             .on_press(Message::Edit(Edit::Recover)),
             Message::Edit(Edit::Recover),
             Color::WHITE,
+            true,
         );
         let effective = width / (f32::from(self.device.text) / 100.);
         if effective >= 880. {
@@ -902,7 +931,11 @@ impl Ui {
             if effective < 650. {
                 content = content.push(self.action(
                     ARROW,
-                    &format!("{} · {}", l.t("Раздел", "Section"), section.title(l)),
+                    &if self.short_labels {
+                        l.t("Разделы", "Sections").to_owned()
+                    } else {
+                        format!("{} · {}", l.t("Раздел", "Section"), section.title(l))
+                    },
                     Message::Edit(Edit::SectionMenu),
                     true,
                 ));

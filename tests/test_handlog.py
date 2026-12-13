@@ -32,7 +32,7 @@ class HandlogTest(unittest.TestCase):
             child: '<main><h1>Пересдачи</h1><article><table><tr><th>Курс</th><th>Срок</th></tr><tr><td>Python</td><td>Пятница</td></tr></table><a href="/files/rules.pdf">Правила</a></article></main>',
         }
 
-        def fetch(path):
+        def fetch(path, client=None):
             if path not in pages:
                 raise Problem("Page absent")
             return pages[path].encode()

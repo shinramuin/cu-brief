@@ -1,7 +1,10 @@
 """Read personal LMS results, activity settings and the linked course syllabus."""
 
+import json
+import math
 import re
 from collections import defaultdict
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 
@@ -18,11 +21,15 @@ def _groups(text, start):
 def _number(value):
     if value is None or not re.fullmatch(r"-?\d+(?:[.,]\d+)?", str(value)):
         return None
-    return float(str(value).replace(",", "."))
+    number = float(str(value).replace(",", "."))
+    return number if math.isfinite(number) else None
 
 
 def _integer(value):
-    return int(value) if value is not None and value.isdigit() else None
+    if value is None or not re.fullmatch(r"[0-9]{1,19}", str(value)):
+        return None
+    number = int(value)
+    return number if number < 2**63 else None
 
 
 def _flag(value):
@@ -39,52 +46,127 @@ def _summary(fields):
     }
 
 
-def courses(archive):
-    """List enrolled and listener courses using stable LMS course identifiers."""
-    overview = archive.db.execute(
-        "SELECT body FROM records WHERE source='lms' AND key='/performance/student'"
+def _checked(row):
+    # A general LMS sync may have skipped this exact resource. Only a
+    # successful fetch of the results themselves can supply its time.
+    if not row or not row["version"].startswith("scores:"):
+        return None
+    try:
+        date = datetime.fromisoformat(row["version"][7:])
+        if date.tzinfo:
+            return date.astimezone(UTC).isoformat()
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _overview(db):
+    row = db.execute(
+        """SELECT id,body,version FROM records WHERE source='lms'
+           AND scope IN ('/performance/student','student') AND key='/performance/student'
+           ORDER BY scope='/performance/student' DESC LIMIT 1"""
     ).fetchone()
-    results = {}
-    if overview:
-        results = {
-            _integer(fields["id"]): fields
-            for fields in _groups(overview["body"].removeprefix("courses: "), "id")
-        }
-    items = []
-    for row in archive.db.execute(
-        "SELECT id,scope,title FROM records WHERE source='lms' AND kind='course' ORDER BY title,id"
-    ):
-        match = re.fullmatch(r"course/(\d+)", row["scope"])
-        if not match:
-            continue
-        identifier = int(match[1])
-        fields = results.get(identifier, {})
-        items.append(
-            {
-                "id": identifier,
-                "title": row["title"],
-                "record_id": row["id"],
-                **_summary(fields),
-                "enrollment": fields.get("courseStudentsStatus"),
-            }
-        )
-    return {"courses": items}
-
-
-def _personal_assessments(archive, performance):
-    by_activity = defaultdict(dict)
-    if not performance:
-        return by_activity
-    tasks = performance["body"].partition("\nblockers:")[0].removeprefix("tasks: ")
-    for task in _groups(tasks, "id"):
-        task_id = _integer(task["id"])
-        activity = task.get("activity", "").removeprefix("id: ")
-        if task_id is None or not activity.isdigit():
-            continue
-        row = archive.db.execute(
-            "SELECT id,title FROM records WHERE source='lms' AND scope=? AND key='task' AND kind='assignment'",
-            (f"task/{task_id}",),
+    if not row:
+        # Older archives sometimes used another scope for the student endpoint.
+        row = db.execute(
+            """SELECT id,body,version FROM records WHERE source='lms'
+               AND key='/performance/student' ORDER BY id DESC LIMIT 1"""
         ).fetchone()
+    fields = {}
+    if row:
+        fields = {
+            _integer(item["id"]): item
+            for item in _groups(row["body"].removeprefix("courses: "), "id")
+        }
+    return row, fields
+
+
+def _snapshots(db, identifier=None):
+    """Use one indexed lookup per record group, independent of course count."""
+    query = (
+        "SELECT id,scope,title,body FROM records WHERE source='lms' AND kind='course'"
+    )
+    if identifier is not None:
+        query += " AND scope=?"
+    records = {
+        row["scope"]: {"course": row}
+        for row in db.execute(
+            query + " ORDER BY title,id",
+            (f"course/{identifier}",) if identifier is not None else (),
+        )
+        if row["scope"].startswith("course/") and _integer(row["scope"][7:])
+    }
+    if not records:
+        return
+    for row in db.execute(
+        """SELECT r.id,r.scope,r.key,r.body,r.version FROM json_each(?) ids
+           CROSS JOIN records r ON r.source='lms' AND r.scope=ids.value
+             AND r.key IN ('details','details/activities','details/student-performance')""",
+        (json.dumps(list(records)),),
+    ):
+        records[row["scope"]][row["key"]] = row
+    overview, results = _overview(db)
+    gaps = {}
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lms_score_gaps'"
+    ).fetchone():
+        gaps = dict(db.execute("SELECT scope,reason FROM lms_score_gaps"))
+    for scope, rows in records.items():
+        course_id = int(scope[7:])
+        row = rows["course"]
+        fields = results.get(course_id, {})
+        settings = rows.get("details/activities")
+        performance = rows.get("details/student-performance")
+        official, summary = _official_blockers(performance)
+        sources = {"course": row["id"]}
+        if overview and fields:
+            sources["overview"] = overview["id"]
+        if performance:
+            sources["performance"] = performance["id"]
+        if settings:
+            sources["activities"] = settings["id"]
+
+        # Overview and course responses may disagree. Prefer the course's
+        # own personal results and attribute every fallback separately.
+        result = _summary(fields)
+        source_rows = {k: overview for k, v in result.items() if v is not None}
+        for key, value in summary.items():
+            if value is not None:
+                result[key] = value
+                source_rows[key] = performance
+        checks = [_checked(r) for r in source_rows.values()]
+        detail = {
+            "id": course_id,
+            "title": row["title"],
+            "record_id": row["id"],
+            **result,
+            "enrollment": fields.get("courseStudentsStatus"),
+            "checked_at": min(checks) if checks and all(checks) else None,
+            "check_issue": gaps.get(scope),
+            "summary_sources": {key: r["id"] for key, r in source_rows.items()},
+            "sources": sources,
+            "official_blockers": official,
+        }
+        yield detail, rows
+
+
+def courses(archive):
+    """Enrolled and listener courses. Totals use the same authority as course()."""
+    return {"courses": [item for item, _ in _snapshots(archive.db)]}
+
+
+def _tasks(performance):
+    if not performance:
+        return {}
+    tasks = performance["body"].partition("\nblockers:")[0].removeprefix("tasks: ")
+    return {tid: task for task in _groups(tasks, "id") if (tid := _integer(task["id"]))}
+
+
+def _personal_assessments(tasks, assignments, source_id):
+    by_activity = defaultdict(dict)
+    for task_id, task in tasks.items():
+        activity = task.get("activity", "").removeprefix("id: ")
+        row = assignments.get(f"task/{task_id}")
         by_activity[activity][task_id] = {
             "task_id": task_id,
             "exercise_id": _integer(task.get("exerciseId")),
@@ -94,7 +176,7 @@ def _personal_assessments(archive, performance):
             "max_score": _number(task.get("maxScore")),
             "normalized_score": _number(task.get("normalizedScore")),
             "record_id": row["id"] if row else None,
-            "source_id": row["id"] if row else performance["id"],
+            "source_id": row["id"] if row else source_id,
         }
     return by_activity
 
@@ -167,14 +249,15 @@ def _activities(settings, performance, personal):
     return result
 
 
-def _syllabus(archive, record):
+def _syllabus_path(record):
     url = _fields(record["body"]).get("syllabusUrl", "")
-    path = urlsplit(url).path
-    if not re.fullmatch(r"/space/[\w-]+/article/[\w-]+", path):
+    try:
+        path = urlsplit(url).path
+    except ValueError:
         return None
-    return archive.db.execute(
-        "SELECT id,body FROM records WHERE source='handlog' AND key=?", (path,)
-    ).fetchone()
+    if re.fullmatch(r"/space/[\w-]+/article/[\w-]+", path):
+        return path
+    return None
 
 
 def _official_blockers(performance):
@@ -244,51 +327,74 @@ def _next_steps(activities, blockers):
     return steps
 
 
-def course(archive, identifier):
-    """Detail one course. An absent score, rule or threshold stays unknown."""
-    identifier = str(identifier).removeprefix("course/")
-    if not identifier.isdigit():
-        return None
-    detail = next(
-        (item for item in courses(archive)["courses"] if item["id"] == int(identifier)),
-        None,
-    )
-    if detail is None:
-        return None
-    scope = f"course/{detail['id']}"
-    records = {
-        row["key"]: row
-        for row in archive.db.execute(
-            """SELECT id,key,body FROM records WHERE source='lms' AND scope=?
-        AND key IN (?, 'details','details/activities','details/student-performance')""",
-            (scope, scope),
+def _results(archive, identifier=None):
+    db = archive.db
+    snapshots = list(_snapshots(db, identifier))
+    if not snapshots:
+        return
+    tasks = {
+        item["id"]: _tasks(rows.get("details/student-performance"))
+        for item, rows in snapshots
+    }
+    paths = {
+        item["id"]: _syllabus_path(rows.get("details") or rows["course"])
+        for item, rows in snapshots
+    }
+    assignments = {
+        row["scope"]: row
+        for row in db.execute(
+            """SELECT r.id,r.scope,r.title FROM json_each(?) ids
+              CROSS JOIN records r ON r.source='lms' AND r.scope=ids.value
+                AND r.key='task' AND r.kind='assignment'""",
+            (json.dumps([f"task/{tid}" for group in tasks.values() for tid in group]),),
         )
     }
-    sources = {"course": detail["record_id"]}
-    overview = archive.db.execute(
-        "SELECT id FROM records WHERE source='lms' AND key='/performance/student'"
-    ).fetchone()
-    if overview:
-        sources["overview"] = overview["id"]
-    performance = records.get("details/student-performance")
-    settings = records.get("details/activities")
-    syllabus = _syllabus(archive, records.get("details") or records[scope])
-    for key, row in (
-        ("performance", performance),
-        ("activities", settings),
-        ("syllabus", syllabus),
-    ):
-        if row:
-            sources[key] = row["id"]
-    performance_text = performance["body"] if performance else ""
-    official_blockers, summary = _official_blockers(performance)
-    summary_sources = {
-        key: sources.get("overview") for key in _summary({}) if detail[key] is not None
+    syllabi = {
+        row["key"]: row
+        for row in db.execute(
+            """SELECT id,key,body FROM records WHERE source='handlog'
+            AND kind IN ('handbook article','article') AND key IN (SELECT value FROM json_each(?))
+            AND coverage!='unavailable'""",
+            (json.dumps([p for p in paths.values() if p]),),
+        )
     }
-    for key, value in summary.items():
-        if value is not None:
-            detail[key] = value
-            summary_sources[key] = performance["id"]
+    for detail, rows in snapshots:
+        syllabus = syllabi.get(paths[detail["id"]])
+        if syllabus:
+            detail["sources"]["syllabus"] = syllabus["id"]
+        performance = rows.get("details/student-performance")
+        settings = rows.get("details/activities")
+        personal = _personal_assessments(
+            tasks[detail["id"]], assignments, detail["sources"].get("performance")
+        )
+        activities = _activities(
+            settings["body"] if settings else "",
+            performance["body"] if performance else "",
+            personal,
+        )
+        configured = {str(item["id"]) for item in activities}
+        other = [
+            t
+            for key, group in personal.items()
+            if key not in configured
+            for t in group.values()
+        ]
+        rules, threshold = _rules(syllabus)
+        yield (
+            {
+                **detail,
+                "activities": activities,
+                "other_assessments": other,
+                "syllabus_path": syllabus["key"] if syllabus else None,
+                "pass_threshold": threshold,
+            },
+            syllabus,
+            rules,
+            performance,
+        )
+
+
+def _rules(syllabus):
     rules = []
     threshold = None
     if syllabus:
@@ -309,11 +415,27 @@ def course(archive, identifier):
             )
             if match and "Блокеры" not in rules:
                 threshold = _number(match[1])
-    activities = _activities(
-        settings["body"] if settings else "",
-        performance_text,
-        _personal_assessments(archive, performance),
-    )
+    return rules, threshold
+
+
+def scorebook(archive, identifier=None):
+    """Local academic results, without chat excerpts or full handbook bodies."""
+    return {"courses": [detail for detail, *_ in _results(archive, identifier)]}
+
+
+def course(archive, identifier):
+    """Detail one course. An absent score, rule or threshold stays unknown."""
+    identifier = _integer(str(identifier).removeprefix("course/"))
+    if not identifier:
+        return None
+    result = next(_results(archive, identifier), None)
+    if result is None:
+        return None
+    detail, syllabus, rules, performance = result
+    performance_text = performance["body"] if performance else ""
+    activities = detail["activities"]
+    official_blockers = detail["official_blockers"]
+    threshold = detail["pass_threshold"]
     gaps = []
     if not activities:
         gaps.append("В архиве нет настроек активностей LMS.")
@@ -324,13 +446,8 @@ def course(archive, identifier):
     recovery = _recovery(syllabus)
     return {
         **detail,
-        "activities": activities,
-        "pass_threshold": threshold,
-        "official_blockers": official_blockers,
-        "summary_sources": summary_sources,
         "recovery_guidance": recovery,
         "next_steps": _next_steps(activities, official_blockers),
         "syllabus_rules": rules,
-        "sources": sources,
         "gaps": gaps,
     }

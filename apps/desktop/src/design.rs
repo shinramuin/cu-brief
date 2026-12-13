@@ -21,6 +21,8 @@ pub struct Ui {
     pub metadata: bool,
     pub concise: bool,
     pub tight: bool,
+    pub short_labels: bool,
+    pub title_size: u16,
     pub course_color: Option<Color>,
 }
 pub fn color(n: u32) -> Color {
@@ -126,6 +128,8 @@ impl Ui {
             metadata: p.dashboard.metadata,
             concise: p.dashboard.concise,
             tight: false,
+            short_labels: false,
+            title_size: 34,
             course_color: None,
         }
     }
@@ -148,6 +152,38 @@ impl Ui {
     }
     pub fn size(self, n: u16) -> f32 {
         f32::from(n) * f32::from(self.device.text) / 100.
+    }
+    pub fn at_width(mut self, width: f32) -> Self {
+        // Iced already applies the interface scale. Compare the remaining
+        // logical width to text units without scaling the controls again.
+        let available = width / self.size(1);
+        self.tight = available < 350.;
+        self.short_labels = available < 235.;
+        self.title_size = match available as u32 {
+            0..=115 => 14,
+            116..=159 => 16,
+            160..=209 => 19,
+            210..=269 => 23,
+            270..=349 => 27,
+            _ => 34,
+        };
+        self
+    }
+
+    pub fn insets(self, width: f32) -> Padding {
+        if self.short_labels {
+            // The scroll thumb overlays the final ten logical pixels.
+            Padding {
+                top: 8.,
+                bottom: 8.,
+                left: 6.,
+                right: 12.,
+            }
+        } else if width < 660. {
+            [17, 14].into()
+        } else {
+            [24, 28].into()
+        }
     }
     pub fn gap(self, n: f32) -> f32 {
         n * match self.device.density {
@@ -212,6 +248,39 @@ impl Ui {
 mod tests {
     use super::*;
     use cu_brief_desktop::preferences::Mode;
+
+    #[test]
+    fn narrow_layout_uses_logical_width_and_preserves_user_font_scale() {
+        let mut p = Preferences::default();
+        p.device.scale = 200;
+        p.device.text = 150;
+        let ui = Ui::new(&p, true);
+        // Iced already reports logical pixels after OS and UI scaling.
+        let phone = ui.at_width(390. / 2.);
+        assert!(phone.tight && phone.short_labels);
+        assert_eq!(phone.size(16), 24.);
+        assert!(phone.title_size <= 17);
+        let small = ui.at_width(320. / 2.);
+        assert!(small.title_size <= 15);
+        assert!(small.insets(160.).right > 10.);
+        assert!(160. - small.insets(160.).horizontal() >= 140.);
+        let laptop = ui.at_width(1280. / 2.);
+        assert!(!laptop.tight && !laptop.short_labels);
+        assert_eq!(laptop.size(16), phone.size(16));
+        let regular = Ui::new(&Preferences::default(), true).at_width(1280.);
+        assert_eq!(regular.title_size, 34);
+        assert!(!regular.tight && !regular.short_labels);
+    }
+
+    #[test]
+    fn compact_date_keeps_the_day_and_localized_month() {
+        use cu_brief_desktop::preferences::Language::{En, Ru};
+        let d = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        assert_eq!(Ru.compact_date(d), "9 дек");
+        assert_eq!(En.compact_date(d), "9 Dec");
+        let may = chrono::NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+        assert_eq!(Ru.compact_date(may), "1 мая");
+    }
     #[test]
     fn text_and_boundaries_meet_contrast_targets_in_every_preset() {
         let mut p = Preferences::default();
@@ -222,6 +291,11 @@ mod tests {
                     p.appearance.mode = mode;
                     p.appearance.high_contrast = high;
                     let ui = Ui::new(&p, false);
+                    // The native window itself supplies the page background and text.
+                    let theme = ui.theme();
+                    let window = theme.extended_palette().background.base;
+                    assert_eq!(window.color, ui.bg);
+                    assert_eq!(window.text, ui.text);
                     for surface in [ui.bg, ui.surface, ui.tint] {
                         for ink in [ui.text, ui.muted, ui.accent] {
                             assert!(

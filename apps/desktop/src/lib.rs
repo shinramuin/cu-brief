@@ -1,3 +1,16 @@
+pub mod assessments;
+pub mod calendar;
+pub mod catalog;
+pub mod dashboard;
+pub mod diagnostics;
+pub mod document;
+pub mod file_gaps;
+pub mod origin;
 pub mod preferences;
 pub mod schedule;
+pub mod scores;
+pub mod search;
+pub mod setup;
+pub mod sign_in;
+pub mod snapshots;
 pub mod sync_progress;

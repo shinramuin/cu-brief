@@ -25,7 +25,7 @@ class SyncProgressTest(unittest.TestCase):
                 (archive.folder / "time.lock").open("a") as lock,
                 patch("cu_brief.jobs.credentials", return_value={}),
                 patch("cu_brief.jobs.collect_links", return_value={}),
-                patch("cu_brief.jobs.time.monotonic", return_value=100.0),
+                patch("cu_brief.progress.time.monotonic", return_value=100.0),
                 patch("cu_brief.jobs.importlib.import_module") as module,
             ):
                 fcntl.flock(lock, fcntl.LOCK_EX)

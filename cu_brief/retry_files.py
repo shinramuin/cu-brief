@@ -7,7 +7,7 @@ from email import policy
 from email.parser import BytesParser
 from functools import lru_cache
 
-from .archive import TIME_MEMBER_RECORD
+from .archive import FILE_KINDS, TIME_MEMBER_RECORD
 from .auth import credentials
 from .common import TIME, Api, Problem, clean, reason
 from .extract import (
@@ -15,7 +15,7 @@ from .extract import (
     extraction_mime,
     extraction_state,
 )
-from .file_io import read_response
+from .file_io import download_batch, read_response
 from .library import DiskReserve, original_path, save_original
 from .sources import lms
 from .yandex_web import BASE, bootstrap
@@ -121,14 +121,24 @@ def record_saved_original(archive, row, mime):
     return row
 
 
+# Writable archives always have this partial index. Repeat its predicate so
+# SQLite can use it, then narrow the manifest to native files, excluding links
+# and retired versions. The later ID lookup rechecks membership before I/O.
+_NATIVE_FILES = f"""r.source=? AND r.kind IN {FILE_KINDS}
+    AND +r.kind='attachment' AND {TIME_MEMBER_RECORD}"""
+
+
+@download_batch()
 def retry(archive, sources):
     results = {}
     for source in sources:
-        query = f"""SELECT id,scope,key,parent,title,version,coverage,body FROM records r
-                 WHERE source=? AND {TIME_MEMBER_RECORD} AND kind='attachment' AND coverage!='text' ORDER BY id"""
         ids = [
             r[0]
-            for r in archive.db.execute("SELECT id FROM (" + query + ")", (source,))
+            for r in archive.db.execute(
+                f"""SELECT r.id FROM records r INDEXED BY by_file_version
+                    WHERE {_NATIVE_FILES} AND r.coverage!='text' ORDER BY r.id""",
+                (source,),
+            )
         ]
         if not ids:
             continue
@@ -268,6 +278,7 @@ def _telegram_reader():
     return close, lambda row: loop.run_until_complete(fetch(row))
 
 
+@download_batch()
 def backfill(archive, sources, limit=None, progress=None):
     """Populate missing originals without re-decoding files or rereading whole chats."""
     if limit is not None and limit < 0:
@@ -290,9 +301,9 @@ def backfill(archive, sources, limit=None, progress=None):
         ids = [
             r[0]
             for r in archive.db.execute(
-                f"""SELECT r.id FROM records r LEFT JOIN file_backfill_failures f
-            ON f.record_id=r.id AND f.version=r.version WHERE r.source=? AND {TIME_MEMBER_RECORD} AND r.kind='attachment'
-            ORDER BY f.attempted,r.id""",
+                f"""SELECT r.id FROM records r INDEXED BY by_file_version
+                    LEFT JOIN file_backfill_failures f ON f.record_id=r.id AND f.version=r.version
+                    WHERE {_NATIVE_FILES} ORDER BY f.attempted,r.id""",
                 (source,),
             )
         ]

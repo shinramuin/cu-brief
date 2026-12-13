@@ -158,3 +158,33 @@ fn retired_chat_start_page_opens_my_day_in_saved_and_transferred_preferences() {
         "day"
     );
 }
+
+#[test]
+fn calendar_week_start_defaults_to_monday_and_survives_transfer() {
+    let mut prefs = Preferences::default();
+    let mut legacy = serde_json::to_value(&prefs).unwrap();
+    legacy["dates"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sunday_first");
+    assert!(
+        !Preferences::decode(&serde_json::to_vec(&legacy).unwrap())
+            .unwrap()
+            .dates
+            .sunday_first
+    );
+    prefs.dates.sunday_first = true;
+    let bytes = prefs.export(false).unwrap();
+    assert!(
+        Preferences::default()
+            .import(&bytes, false)
+            .unwrap()
+            .dates
+            .sunday_first
+    );
+    let mut invalid: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    invalid["dates"]["sunday_first"] = json!("true");
+    assert!(prefs
+        .import(&serde_json::to_vec(&invalid).unwrap(), false)
+        .is_err());
+}

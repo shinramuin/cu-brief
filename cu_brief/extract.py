@@ -14,9 +14,10 @@ from bs4 import BeautifulSoup
 from defusedxml import ElementTree as ET
 from pypdf import PdfReader
 
-from .common import Problem, clean, reason
+from .common import HttpProblem, Problem, SessionExpired, clean, reason
 from .file_io import max_bytes
 from .library import original_path, save_original
+from .progress import decoding, track
 from .sync_modes import known, reuse_extraction
 
 TEXT = {
@@ -69,8 +70,37 @@ AUDIO = {
 IMAGE = {"png", "jpg", "jpeg", "webp", "tif", "tiff", "bmp", "gif"}
 VIDEO = {"mp4", "mov", "mkv", "webm", "avi", "mpeg"}
 VISUAL_GAP = "\nVisual track not indexed."
+EARLIER_EMPTY_TEXT = (
+    "source='handlog' AND kind='archived attachment' AND coverage='text' AND body=''"
+)
 SAVED_PARSE_COVERAGE = """coverage NOT IN ('text','directory')
-    AND coverage IN ('deferred','unparsed','original')"""
+    AND (coverage IN ('deferred','unparsed','original')
+      OR (coverage='partial' AND kind IN ('attachment','linked attachment','archived attachment')
+          AND lower(title) LIKE '%.pdf'))"""
+EMPTY_TEXT = "File contained no extractable text"
+# Avoid fetching large bodies just to check the outcome of an earlier image pass.
+CACHED_EXTRACTION = (
+    "coverage,state,CASE WHEN coverage='unparsed' THEN body END AS diagnostic"
+)
+
+
+def reuse_on_sync(previous, name, profile, *, legacy_native=False):
+    """Reuse only version-matched rows. Explicit local reprocessing bypasses this."""
+    coverage, state = previous["coverage"], previous["state"]
+    if state.startswith("parse:") and state.split(":", 2)[1] in ("ocr", "all"):
+        # Speech adds no new decoder to PDFs or still images. A completed OCR pass
+        # can legitimately read no text on a logo. Missing tools and failed reads
+        # have other diagnostics and must remain retryable.
+        suffix = Path(name).suffix.lower().lstrip(".")
+        if coverage == "partial" and suffix == "pdf":
+            return True
+        if (
+            coverage == "unparsed"
+            and previous["diagnostic"] == EMPTY_TEXT
+            and (suffix in IMAGE or extraction_mime(state).startswith("image/"))
+        ):
+            return True
+    return reuse_extraction(coverage, state, profile, legacy_native=legacy_native)
 
 
 def deferred_media(name, mime, profile):
@@ -103,6 +133,7 @@ def execute(cmd, data=None, timeout=180):
     return run.stdout.decode("utf-8", errors="replace").strip()
 
 
+@decoding("ocr")
 def ocr(data):
     if not shutil.which("tesseract"):
         raise Problem("Image OCR needs Tesseract and language data")
@@ -112,6 +143,7 @@ def ocr(data):
     )
 
 
+@decoding("speech")
 def transcribe(data, ext):
     model = os.getenv("CU_WHISPER_MODEL")
     if not model:
@@ -355,7 +387,7 @@ def extract(name, data, mime="", depth=0, *, profile=None):
 def extract_attachment(name, data, mime="", *, profile=None):
     body, status = extract(name, data, mime, profile=profile)
     if not body.strip():
-        raise Problem("File contained no extractable text")
+        raise Problem(EMPTY_TEXT)
     return body, status
 
 
@@ -411,7 +443,19 @@ def saved_video_transcript(scan, scope, key, version):
 
 
 def attachment(
-    scan, scope, key, version, name, url, loader, *, channel="", parent="", mime=""
+    scan,
+    scope,
+    key,
+    version,
+    name,
+    url,
+    loader,
+    *,
+    channel="",
+    parent="",
+    mime="",
+    raise_http=(),
+    reuse=None,
 ):
     content = getattr(scan, "content", None)
     if known(scan, scope, key):
@@ -419,14 +463,11 @@ def attachment(
     cached = scan.cached(scope, key, version)
     if not cached and content and not getattr(scan, "new_only", False):
         prior = scan.db.execute(
-            "SELECT coverage,state FROM records WHERE source=? AND scope=? AND key=? AND version=?",
+            f"SELECT id,{CACHED_EXTRACTION} FROM records WHERE source=? AND scope=? AND key=? AND version=?",
             (scan.source, scope, key, str(version)),
         ).fetchone()
-        if prior and reuse_extraction(*prior, content, legacy_native=True):
-            scan.db.execute(
-                "UPDATE records SET seen=? WHERE source=? AND scope=? AND key=? AND version=?",
-                (scan.tag, scan.source, scope, key, str(version)),
-            )
+        if prior and reuse_on_sync(prior, name, content, legacy_native=True):
+            scan.retain(scope, prior["id"])
             cached = True
     path = original_path(scan.archive, scan.source, scope, key, version)
     transcript = (
@@ -437,7 +478,11 @@ def attachment(
         else None
     )
     file_issue = f"{scope}/file/{key}"
+    shared = None
+    state = extraction_state(content, mime)
     try:
+        if not path and reuse:
+            path, shared = reuse()
         if not path:
             path = save_original(
                 scan.archive,
@@ -449,7 +494,11 @@ def attachment(
                 loader(),
                 channel=channel,
             )
-    except Exception as exc:  # noqa: BLE001 - third-party download callback
+    except SessionExpired:
+        raise
+    except Exception as exc:
+        if isinstance(exc, HttpProblem) and exc.status in raise_http:
+            raise
         body, status = reason(exc), "unavailable"
         scan.issue(file_issue, body)
         if cached or transcript is not None:
@@ -462,6 +511,12 @@ def attachment(
             return
         if transcript is not None:
             body, status = transcript, "partial"
+        elif (
+            shared is not None
+            and Path(name).suffix.lower() == Path(shared["title"]).suffix.lower()
+            and reuse_on_sync(shared, name, content, legacy_native=True)
+        ):
+            body, status, state = shared["body"], shared["coverage"], shared["state"]
         else:
             try:
                 skipped = deferred_media(name, mime, content or "all")
@@ -482,7 +537,7 @@ def attachment(
         parent=parent,
         coverage=status,
         version=version,
-        state=extraction_state(content, mime),
+        state=state,
     )
 
 
@@ -503,26 +558,34 @@ def extraction_mime(state):
 
 def parse_deferred(archive, source, profile, on_record):
     """Retry deferred or failed extraction from originals already saved locally."""
-    from .archive import EMPTY_ATTACHMENT_TEXT, VISIBLE_RECORD
+    from .archive import VISIBLE_RECORD
+    from .archive_schema import EMPTY_ATTACHMENT_TEXT
 
+    # Earlier archives have a partial index for empty *current* files.
+    # Keep it usable and find any retained blank copies by their own kind.
     ids = archive.db.execute(
         f"""SELECT id FROM records r WHERE source=? AND {VISIBLE_RECORD}
            AND {SAVED_PARSE_COVERAGE}
            UNION ALL SELECT id FROM records r INDEXED BY by_empty_attachment_text
            WHERE source=? AND {VISIBLE_RECORD}
-           AND {EMPTY_ATTACHMENT_TEXT} ORDER BY id""",
-        (source, source),
+           AND {EMPTY_ATTACHMENT_TEXT}
+           UNION ALL SELECT id FROM records r WHERE source=? AND {EARLIER_EMPTY_TEXT} ORDER BY id""",
+        (source, source, source),
     ).fetchall()
     complete = True
-    for (rid,) in ids:
+    for (rid,) in track("files", ids):
         row = archive.db.execute(
             f"""SELECT scope,key,title,version,state,coverage FROM records WHERE id=?
-                AND (({SAVED_PARSE_COVERAGE}) OR ({EMPTY_ATTACHMENT_TEXT}))""",
+                AND (({SAVED_PARSE_COVERAGE}) OR ({EMPTY_ATTACHMENT_TEXT}) OR ({EARLIER_EMPTY_TEXT}))""",
             (rid,),
         ).fetchone()
-        if not row or (
-            row["coverage"] != "text"
-            and reuse_extraction(row["coverage"], row["state"], profile)
+        if not row:
+            continue
+        if row["coverage"] == "partial":
+            if profile == "text":
+                continue
+        elif row["coverage"] != "text" and reuse_extraction(
+            row["coverage"], row["state"], profile
         ):
             continue
         mime = extraction_mime(row["state"])
@@ -534,14 +597,17 @@ def parse_deferred(archive, source, profile, on_record):
             )
             if path is None:
                 # A failed download needs a file retry before it is eligible here.
-                if row["coverage"] in ("deferred", "text"):
+                if row["coverage"] in ("deferred", "text", "partial"):
                     complete = False
                 continue
             on_record()
             body, status = extract_original(row["title"], path, mime, profile=profile)
+            if row["coverage"] == "partial" and status != "text":
+                complete = False
+                continue
         except Exception as exc:  # noqa: BLE001 - isolate decoder failures per saved file
             complete = False
-            if row["coverage"] == "deferred":
+            if row["coverage"] in ("deferred", "partial"):
                 # Limited decoders may already have indexed entire pages of text.
                 # Keep their text and profile available for the next upgrade attempt.
                 continue

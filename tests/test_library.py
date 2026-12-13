@@ -15,6 +15,36 @@ class LibraryTest(unittest.TestCase):
         self.addCleanup(self.archive.db.close)
         self.scan = self.archive.start("lms")
 
+    def test_file_maintenance_visits_attachments_instead_of_all_messages(self):
+        from cu_brief.retry_files import backfill, retry
+
+        db = self.archive.db
+        scan = self.archive.start("time")
+        db.executemany("INSERT INTO channels VALUES (?,?)", [("mine", 1), ("left", 0)])
+        with db:
+            db.execute("BEGIN")
+            for i in range(2500):
+                scan.put("mine", str(i), "message", "Ordinary post", "Hello")
+            scan.put("mine", "f", "attachment", "Notes.txt", "Text", version="1")
+            scan.put("left", "f", "attachment", "Left.txt", coverage="unavailable")
+        with patch("cu_brief.retry_files.loader") as loader:
+            for operation in ("backfill", "retry"):
+                with self.subTest(operation=operation):
+                    chunks = []
+                    db.set_progress_handler(
+                        lambda steps=chunks: steps.append(1) or 0, 500
+                    )
+                    try:
+                        if operation == "backfill":
+                            result = backfill(self.archive, ["time"], limit=0)
+                            self.assertEqual(result["time"]["deferred"], 1)
+                        else:
+                            self.assertEqual(retry(self.archive, ["time"]), {})
+                    finally:
+                        db.set_progress_handler(None, 0)
+                    self.assertLess(len(chunks), 6)
+            loader.assert_not_called()
+
     def test_video_reuses_transcript_on_rescan_and_decodes_changed_version(self):
         source = Mock(side_effect=[b"original video", b"edited video"])
         with patch(

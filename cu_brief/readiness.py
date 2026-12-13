@@ -4,6 +4,7 @@ import re
 from urllib.parse import unquote, urlsplit
 
 from .archive import VISIBLE_RECORD
+from .submission_evidence import task_parts
 
 DIRECTIVE = re.compile(
     r"\b(?:загрузи(?:те|ть)?|приложи(?:те|ть)?|прикрепи(?:те|ть)?|заполни(?:те|ть)?|"
@@ -82,7 +83,7 @@ def instructions(row):
     if row["source"] == "time" and row["kind"] in ("reply", "message"):
         raw = re.split(r"\n(?:metadata|props):", raw, maxsplit=1)[0]
     elif row["kind"] == "assignment":
-        raw = raw.split("\nsolution: ", 1)[0]
+        raw, _ = task_parts(raw)
     section = HEADING.search(raw)
     if section and row["kind"] in (
         "material",

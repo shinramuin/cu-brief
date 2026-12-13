@@ -96,6 +96,7 @@ pub enum Edit {
     CourseColor(u64, Option<String>),
     Zone(Zone),
     Clock(bool),
+    SundayFirst(bool),
     Interval(u16),
     IncludeDevice,
     Import,
@@ -281,17 +282,14 @@ impl App {
                 }
                 return Task::none();
             }
-            Menu => {
-                self.nav_open = !self.nav_open;
-                return Self::scroll_to(0.);
-            }
+            Menu => return self.toggle_nav(),
             DashboardSettings => {
                 self.editor.section = crate::personalize::Section::Day;
                 return self.update_inner(Message::Navigate(Page::Settings));
             }
             ShowAll => {
                 self.show_all = !self.show_all;
-                return Task::none();
+                return self.update_display_clock();
             }
             SectionMenu => {
                 self.editor.section_menu = !self.editor.section_menu;
@@ -343,6 +341,7 @@ impl App {
             CourseColor(id, color) => p.dashboard.courses.entry(id).or_default().color = color,
             Zone(v) => p.dates.zone = v,
             Clock(v) => p.dates.twelve = v,
+            SundayFirst(v) => p.dates.sunday_first = v,
             Interval(s) => p.reread_secs = s,
             IncludeDevice => {
                 self.editor.device_transfer = !self.editor.device_transfer;
@@ -365,9 +364,6 @@ impl App {
             Recover => {
                 p.appearance = Default::default();
                 p.device = Default::default();
-                self.page = Page::Settings;
-                self.selected = None;
-                self.nav_open = false;
                 self.editor.section = crate::personalize::Section::Appearance;
                 self.editor.report(
                     l.t(
@@ -376,7 +372,7 @@ impl App {
                     ),
                     false,
                 );
-                return Self::scroll_to(0.);
+                return self.navigate(Page::Settings);
             }
             ResetAll => {
                 self.editor.confirm_all = true;

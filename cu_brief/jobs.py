@@ -3,13 +3,14 @@
 import contextlib
 import importlib
 import sys
-import time
 
 from cu_brief import locking as fcntl
 
-from .archive import EMPTY_ATTACHMENT_TEXT, VISIBLE_RECORD, Scan
-from .auth import configured_sources, credentials
-from .common import SOURCES, Problem, reason
+from .archive import VISIBLE_RECORD, Scan
+from .archive_schema import EMPTY_ATTACHMENT_TEXT
+from .auth import MissingCredentials, configured_sources, credentials
+from .common import SOURCES, Problem, SessionExpired, reason
+from .progress import SourceProgress, StopRequested, checkpoint
 
 
 def _acquire(locks, archive, name, *, wait=False):
@@ -32,7 +33,9 @@ def maintenance(archive, source, *, wait=False):
         yield all(_acquire(locks, archive, name, wait=wait) for name in names)
 
 
-def collect_links(archive, source, limit=None, *, content=None, new_only=False):
+def collect_links(
+    archive, source, limit=None, *, content=None, new_only=False, force=False
+):
     if source not in ("lms", "time", "mail"):
         return {}
     from .linked_files import sync_links
@@ -40,27 +43,13 @@ def collect_links(archive, source, limit=None, *, content=None, new_only=False):
     with (archive.folder / (source + ".links.lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return sync_links(
-            archive, source, limit=limit, content=content, new_only=new_only
+            archive,
+            source,
+            limit=limit,
+            content=content,
+            new_only=new_only,
+            force=force,
         )
-
-
-class SourceProgress:
-    def __init__(self, source, emit):
-        self.source = source
-        self.emit = emit
-        self.records = 0
-        self.next_update = 0
-
-    def stage(self, stage):
-        if self.emit:
-            self.emit({"source": self.source, "stage": stage, "records": self.records})
-
-    def record(self, stage="reading"):
-        self.records += 1
-        at = time.monotonic()
-        if at >= self.next_update:
-            self.stage(stage)
-            self.next_update = at + 1
 
 
 @contextlib.contextmanager
@@ -91,39 +80,54 @@ def sync(
         raise Problem("Connect a source with cu-brief connect before the first sync")
     ok = True
     for source in sources:
+        checkpoint()
         report = SourceProgress(source, progress)
-        with locked_scan(archive, source, new_only, content) as scan:
+        with locked_scan(archive, source, new_only, content) as scan, report.monitor():
             if scan is None:
                 report.stage("busy")
                 print(source + ": sync already running", file=sys.stderr)
                 ok = False
                 continue
+            report.during_history = (
+                source == "time" and getattr(scan, "during_history", False) is True
+            )
             report.stage("reading")
             if progress:
                 scan.on_record = report.record
             error = ""
+            sign_in_required = False
             try:
+                checkpoint()
                 creds = {} if source == "handlog" else credentials(source)
                 importlib.import_module("cu_brief.sources." + source).sync(
                     scan, creds, full
                 )
                 if source in ("lms", "time", "mail"):
+                    checkpoint()
                     report.stage("files")
                     links = collect_links(
-                        archive, source, content=content, new_only=new_only
+                        archive, source, content=content, new_only=new_only, force=full
                     )
                     if links.get("failed"):
                         scan.issue(
                             "linked files",
                             f"{links['failed']} university-hosted file links unavailable",
                         )
+            except StopRequested:
+                if not report.during_history:
+                    scan.stop()
+                raise
             except KeyboardInterrupt:
                 scan.finish("Import interrupted")
                 raise
             except Exception as exc:  # noqa: BLE001 - report the failed source and continue others
                 error = reason(exc)
+                sign_in_required = isinstance(exc, (SessionExpired, MissingCredentials))
             complete = scan.finish(error)
-            report.stage("failed" if error else "done" if complete else "partial")
+            report.stage(
+                "failed" if error else "done" if complete else "partial",
+                sign_in_required=sign_in_required,
+            )
             ok = complete and ok
             print(
                 f"{source}: {error or ('partial' if scan.problem_count else 'synced')}",
@@ -133,16 +137,103 @@ def sync(
     return ok
 
 
-def parse_saved(archive, sources, content, progress):
-    from .extract import SAVED_PARSE_COVERAGE, parse_deferred
+def check_day(archive, progress=None):
+    """Refresh personal deadlines and the current calendar under their usual locks."""
+    if progress:
+        progress({"sources": ["lms", "yandex"]})
 
-    # Keep both scans on sparse indexes, including files mislabeled by older readers.
+    def forward(event):
+        if "sources" not in event:
+            progress(event)
+
+    emit = forward if progress else None
+    deadlines_ok = check_deadlines(archive, emit)
+    calendar_ok = sync(
+        archive, ["yandex"], new_only=True, content="text", progress=emit
+    )
+    return deadlines_ok and calendar_ok
+
+
+def check_deadlines(archive, progress=None):
+    """Use the LMS writer lock, keeping the import history and cursors intact."""
+    from .sources import lms
+
+    def run(scan, report):
+        report.records, missing = lms.check_deadlines(scan, credentials("lms"))
+        print(
+            f"LMS deadlines: {report.records} changed, {missing} unconfirmed",
+            file=sys.stderr,
+        )
+        return not missing
+
+    return _lms_action(archive, run, progress)
+
+
+def check_scores(archive, progress=None):
+    """Keep the per-course score check separate from LMS import freshness."""
+    from .sources import lms_scores
+
+    def run(scan, report):
+        report.records, complete = lms_scores.check(scan, credentials("lms"))
+        print(f"LMS scores: {report.records} courses checked", file=sys.stderr)
+        return complete
+
+    return _lms_action(archive, run, progress)
+
+
+def refresh_assignment(archive, record_id, content="text", progress=None):
+    from .sources import lms_assignment
+
+    def run(scan, report):
+        stored = lms_assignment.lookup(archive, record_id)
+        scan.content = content
+        scan.on_record = report.record
+        lms_assignment.refresh(scan, stored, credentials("lms"), report)
+        print(
+            f"LMS assignment: {report.records} records, {scan.problem_count} issues",
+            file=sys.stderr,
+        )
+        return not scan.problem_count
+
+    return _lms_action(archive, run, progress)
+
+
+def _lms_action(archive, run, progress):
+    if progress:
+        progress({"sources": ["lms"]})
+    report = SourceProgress("lms", progress)
+    checkpoint()
+    with contextlib.ExitStack() as locks, report.monitor():
+        if not _acquire(locks, archive, "lms"):
+            report.stage("busy")
+            print("LMS: another import is active", file=sys.stderr)
+            return False
+        report.stage("reading")
+        try:
+            checkpoint()
+            complete = run(Scan(archive, "lms"), report)
+        except Exception as exc:  # noqa: BLE001 - end this job with a sanitized progress event
+            report.stage(
+                "failed",
+                sign_in_required=isinstance(exc, (SessionExpired, MissingCredentials)),
+            )
+            print("LMS: " + reason(exc), file=sys.stderr)
+            return False
+        report.stage("done" if complete else "partial")
+        return complete
+
+
+def parse_saved(archive, sources, content, progress):
+    from .extract import EARLIER_EMPTY_TEXT, SAVED_PARSE_COVERAGE, parse_deferred
+
+    # Keep these scans on sparse indexes, including older blank files.
     pending = {
         row[0]
         for row in archive.db.execute(
             f"""SELECT source FROM records r WHERE {VISIBLE_RECORD} AND {SAVED_PARSE_COVERAGE}
                 UNION SELECT source FROM records r INDEXED BY by_empty_attachment_text
-                WHERE {VISIBLE_RECORD} AND {EMPTY_ATTACHMENT_TEXT}"""
+                WHERE {VISIBLE_RECORD} AND {EMPTY_ATTACHMENT_TEXT}
+                UNION SELECT source FROM records WHERE {EARLIER_EMPTY_TEXT}"""
         )
     }
     sources = [s for s in dict.fromkeys(sources or SOURCES) if s in pending]
@@ -150,8 +241,9 @@ def parse_saved(archive, sources, content, progress):
         progress({"sources": sources})
     ok = True
     for source in sources:
+        checkpoint()
         report = SourceProgress(source, progress)
-        with maintenance(archive, source) as acquired:
+        with maintenance(archive, source) as acquired, report.monitor():
             if not acquired:
                 report.stage("busy")
                 if not progress:
@@ -159,9 +251,8 @@ def parse_saved(archive, sources, content, progress):
                 ok = False
                 continue
             report.stage("local")
-            complete = parse_deferred(
-                archive, source, content, lambda report=report: report.record("local")
-            )
+            checkpoint()
+            complete = parse_deferred(archive, source, content, report.record)
             report.stage("done" if complete else "partial")
             if not progress:
                 print(
@@ -218,7 +309,7 @@ def _save_files(archive, source, limit):
         if limit is None
         else max(0, limit - result.get("saved", 0) - result.get("failed", 0))
     )
-    links = collect_links(archive, source, limit=remaining)
+    links = collect_links(archive, source, limit=remaining, force=True)
     if links:
         result["linked_files"] = links
     return result
@@ -251,6 +342,7 @@ def file_jobs(archive, sources, *, retry, limit=None, wait=False, report=None):
                 or (retry and values.get("deferred"))
                 or values.get("unsupported")
                 or values.get("linked_files", {}).get("failed")
+                or values.get("linked_files", {}).get("unavailable")
             ):
                 ok = False
             results[source] = values

@@ -2,11 +2,13 @@
 
 import re
 from datetime import datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 from .archive import COLUMNS, VISIBLE_RECORD
+from .archive_schema import ATTENTION_EXCEPTION, MESSAGE_KINDS
+from .calendar_time import ZONE, event_end, instant
+from .discussion import message_preview
+from .mail_view import letter_text
 
-ZONE = ZoneInfo("Europe/Moscow")
 CLOSED = {
     "evaluated",
     "done",
@@ -20,74 +22,114 @@ CLOSED = {
     "closed",
 }
 ACTION = re.compile(
-    r"\b(?:submit|register|complete|fill out|please send|sign up|due by|deadline|resubmit|upload|bring|сда[тй]|сдать|сдайте|пришли|пришлите|заполн|зарегистрир|регистраци|дедлайн|перен[её]с|перенос|подайте|выберите|загрузите|необходимо|нужно|до\s+\d)",
+    r"\b(?:"
+    r"(?:submit|register|complete|fill out|please (?:send|confirm|reply|attach|select)|"
+    r"sign up|due by|deadline|resubmit|upload|bring|hand in|book a slot)\b"
+    r"|сда(?:ть|й|ча)|пришли|заполн|зарегистрир|регистраци|дедлайн|перен[её]с|перенос"
+    r"|подайте|выберите|загрузите|необходимо|нужно|запишитесь|отправьте|прикрепите|подтвердите"
+    r"|пройдите(?= (?:опрос|тест|анкет|регистраци))|принесите|срок сдачи"
+    r"|(?P<until>до\s+\d{1,4}(?::\d{2}|[./]\d{1,2}(?:[./]\d{2,4})?)?(?!\d))"
+    r")",
+    re.IGNORECASE,
+)
+_RANGE_START = re.compile(
+    r"\b(?:с|от)\s+\d{1,2}(?:[:.]\d{2})?(?:\s*\(?(?:мск|msk|utc)\)?)?\s+$",
+    re.IGNORECASE,
+)
+_AMOUNT = re.compile(
+    r"\s*(?:%|₽|руб|балл|минут|час(?:ов|а)?\b|секунд|участник|человек|раз\b)",
     re.IGNORECASE,
 )
 
 
-def instant(value):
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-        return (
-            parsed.replace(tzinfo=ZONE)
-            if not parsed.tzinfo
-            else parsed.astimezone(ZONE)
-        )
-    except ValueError:
-        return None
+def _cue(text):
+    for match in ACTION.finditer(text):
+        # A timetable interval or an upper bound on a score is not a request.
+        # A later clause in this same message can still carry an actual cue.
+        if match["until"] and (
+            _RANGE_START.search(text, max(0, match.start() - 48), match.start())
+            or _AMOUNT.match(text, match.end())
+        ):
+            continue
+        return match
+    return None
 
 
-def event_end(body, occurrence):
-    """Match the desktop's iCalendar and shared-calendar interval handling."""
-    fields = {}
-    for key, value in re.findall(
-        r"^(DTSTART|DTEND|end):[ \t]*(\S+)", body, re.MULTILINE
-    ):
-        fields.setdefault(key, value)
-    raw = fields.get("DTEND") or fields.get("end")
-    end = instant(raw)
-    if not end or not occurrence:
-        return end
-    start = fields.get("DTSTART")
-    if start and instant(start):
-        # The source records local calendar properties next to an offset-aware
-        # occurrence. Anchor floating durations to that actual occurrence.
-        local_start = datetime.fromisoformat(start)
-        local_end = datetime.fromisoformat(raw)
-        if local_start.tzinfo is None and local_end.tzinfo is None:
-            try:
-                return occurrence + (local_end - local_start)
-            except OverflowError:
-                return None
-    return end
+def message_evidence(row):
+    # Match the two fields independently. Never splice a title ending in
+    # "please" and a message starting with "send" into an invented request.
+    title = row["title"]
+    text = row["excerpt"]
+    if row["source"] == "mail":
+        text = letter_text(text)
+        if text.startswith("BEGIN:VCALENDAR"):
+            text = ""
+        else:
+            text = text.partition("\nBEGIN:VCALENDAR")[0]
+    if row["source"] == "time":
+        text, _ = message_preview(text, 1600)
+    text = " ".join(text.split())
+    match = _cue(title)
+    field = "title"
+    if not match:
+        match = _cue(text)
+        field = "excerpt"
+    if not match:
+        return None
+    original = match.string
+    first, end = match.span()
+    # The shared detector uses stems. Show the original word, up to 40 chars.
+    while end < min(len(original), first + 40) and original[end].isalnum():
+        end += 1
+    cue = original[first : min(end, first + 40)]
+    start = (
+        min(max(first - 95, 0), max(len(text) - 318, 0)) if field == "excerpt" else 0
+    )
+    excerpt = ("…" if start else "") + text[start : start + 318]
+    if len(text) > start + 318:
+        excerpt += "…"
+    return field, cue, excerpt
+
+
+# The date index covers ordinary messages. Keep the partial index for legacy
+# dates and explicit statuses available even when browsing only recent posts.
+RECENT_MESSAGE_IDS = f"""SELECT id FROM records WHERE kind IN {MESSAGE_KINDS} AND state!='own'
+    AND published>=? AND published<?
+    UNION ALL
+    SELECT id FROM records WHERE {ATTENTION_EXCEPTION}"""
+
+
+def message_bounds(start, end):
+    # Allow for differences between the recorded date and the local date.
+    return (
+        (start.date() - timedelta(days=2)).isoformat(),
+        (end.date() + timedelta(days=3)).isoformat(),
+    )
 
 
 def attention(archive, days=7, at=None):
     today = (at or datetime.now(ZONE)).astimezone(ZONE)
     end = datetime.combine(today.date() + timedelta(days=days + 1), time.min, ZONE)
     recent = today - timedelta(days=14)
-    # Allow for differences between the source's local date and its Moscow date.
-    # Nonstandard dates and explicit statuses still take the full Python path.
-    first_date = (recent.date() - timedelta(days=2)).isoformat()
-    after_last_date = (today.date() + timedelta(days=3)).isoformat()
     data = {
         "assignments": [],
         "recently marked failed": [],
         "events": [],
         "messages to check": [],
     }
+    # Keep the bounded date scan separate from rare legacy/status rows.
+    # An IN subquery deduplicates ids before reading bodies and checking membership.
     sql = f"""SELECT {COLUMNS},
              CASE WHEN kind='event' THEN r.body ELSE substr(r.body,1,1600) END excerpt
       FROM records r
-      WHERE kind IN ('assignment','calendar task','event','message','reply','comment','email')
-        AND (kind IN ('assignment','calendar task','event') OR
-             (state!='own' AND (state!='' OR (published>=? AND published<?) OR
-               (published!='' AND published NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'))))
+      WHERE r.id IN (
+          SELECT id FROM records WHERE kind IN ('assignment','calendar task','event')
+          UNION ALL
+          {RECENT_MESSAGE_IDS}
+        )
         AND {VISIBLE_RECORD}
       ORDER BY r.id"""
-    for rec in archive.db.execute(sql, (first_date, after_last_date)):
+    for rec in archive.db.execute(sql, message_bounds(recent, today)):
         row = dict(rec)
         kind, state = row["kind"], row["state"].casefold()
         if state in CLOSED:
@@ -125,11 +167,7 @@ def attention(archive, days=7, at=None):
                 data["events"].append(row)
         elif state != "own":
             published = instant(row["published"])
-            if (
-                published
-                and recent <= published <= today
-                and ACTION.search(row["title"] + " " + row["excerpt"])
-            ):
+            if published and recent <= published <= today and message_evidence(row):
                 data["messages to check"].append(row)
     for k in ("assignments", "events"):
         data[k].sort(

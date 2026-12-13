@@ -2,6 +2,8 @@
 
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
 
 BASE = "https://cuhandlog.ru"
 READER = "https://note.cuhandlog.ru"
@@ -18,3 +20,29 @@ class Entry:
     parent: str
     section: str
     unavailable: bool
+
+
+# A handbook article is also a link directory. Only fetch known file routes.
+RESOURCE_MATCH = 'body : ("cuhandlog ru attachments" OR "static centraluniversity ru")'
+RESOURCE = re.compile(
+    rf"https://(?:(?:note\.)?cuhandlog\.ru/attachments/{UUID}"
+    r"|static\.centraluniversity\.ru/[^\s<>()?#]+?\.pdf)"
+    r"(?=$|[\s)\]>])",
+    re.IGNORECASE,
+)
+
+
+def resources(body):
+    links = {}
+    for line in body.splitlines():
+        for match in RESOURCE.finditer(line):
+            # Keep the original URL identity so existing saved blobs and links still match.
+            url = match[0].replace(READER + "/", BASE + "/", 1)
+            filename = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+            prefix = line[: match.start()].rstrip(" (")
+            if "📎" in prefix:
+                label = prefix.rsplit("📎", 1)[-1].strip()
+                if label:
+                    filename = PurePosixPath(label.replace("\\", "/")).name
+            links.setdefault(url, filename)
+    return links

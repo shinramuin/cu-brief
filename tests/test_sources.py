@@ -130,10 +130,20 @@ class ConnectorTests(unittest.TestCase):
             )
             self.assertEqual(self.archive.status()["time"]["discovered_channels"], 4)
 
+            db.executescript(
+                """CREATE TEMP TABLE writes (channel TEXT, joined INTEGER);
+                CREATE TEMP TRIGGER changed AFTER UPDATE ON channels
+                BEGIN INSERT INTO writes VALUES(new.id,new.joined); END;
+                CREATE TEMP TRIGGER added AFTER INSERT ON channels
+                BEGIN INSERT INTO writes VALUES(new.id,new.joined); END;"""
+            )
             members[:] = [c for c in members if c["id"] != "class"]
             scan = self.archive.start("time", new_only=True)
             time.sync(scan, {})
             self.assertTrue(scan.finish())
+            self.assertEqual(
+                list(map(tuple, db.execute("SELECT * FROM writes"))), [("class", 0)]
+            )
             self.assertEqual(
                 {r["scope"] for r in self.archive.search("Reference")},
                 allowed - {"class"},
@@ -142,6 +152,19 @@ class ConnectorTests(unittest.TestCase):
                 "SELECT id FROM records WHERE scope='class' AND kind='message'"
             ).fetchone()[0]
             self.assertIsNotNone(self.archive.read(rid))
+            db.execute("DELETE FROM writes")
+            for _ in range(2):
+                scan = self.archive.start("time", new_only=True)
+                time.sync(scan, {}, only_channels=set())
+                self.assertTrue(scan.finish())
+            self.assertFalse(db.execute("SELECT * FROM writes").fetchall())
+            members.append(channels["class"])
+            scan = self.archive.start("time", new_only=True)
+            time.sync(scan, {}, only_channels=set())
+            self.assertTrue(scan.finish())
+            self.assertEqual(
+                list(map(tuple, db.execute("SELECT * FROM writes"))), [("class", 1)]
+            )
 
     def test_time_membership_failure_keeps_previous_scope_without_reading_history(self):
         def missing_membership(_params):

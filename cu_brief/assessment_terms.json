@@ -1,0 +1,6 @@
+{
+  "prefixes": ["зачет", "экзамен", "контрольн", "коллоквиум", "аттестац", "пересдач", "защит"],
+  "words": ["exam", "exams", "examination", "assessment", "assessments", "defense", "defence", "midterm", "colloquium", "quiz", "resit"],
+  "numbered": ["кр"],
+  "lms_only": ["test", "тест", "кейс", "проект", "project", "итоговая", "итоговый"]
+}

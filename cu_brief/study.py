@@ -8,10 +8,11 @@ from contextlib import closing
 from pathlib import Path
 
 from . import promises as commitments
-from .archive import VISIBLE_RECORD
+from .archive import FILE_KINDS, VISIBLE_RECORD
 from .common import Problem
+from .entry import PREVIEW_CHARS, assignment_instructions, lesson_resources
 from .readiness import deliverable, instructions, matching_briefs
-from .submission_evidence import assignment_material, submission_evidence
+from .submission_evidence import assignment_material, submission_evidence, task_parts
 
 BASE_FIELDS = "id,title,channel,due,state"
 
@@ -100,6 +101,37 @@ def _prepared_files(title):
     return sorted(results)
 
 
+def _lesson_context(archive, row, material):
+    instructions = assignment_instructions(task_parts(row["body"])[0], material)
+    lessons = lesson_resources(archive, row)
+    # Keep neighbouring handouts discoverable without treating a different
+    # lesson's classroom instructions as requirements for this submission.
+    groups = []
+    for group in lessons[:6]:
+        files = group["files"]
+        notes = group["notes"]
+        groups.append(
+            {
+                "id": group["id"],
+                "title": group["title"],
+                "current": group["current"],
+                "notes": notes[:4],
+                "more_notes": max(0, len(notes) - 4),
+                "files": [
+                    {k: f[k] for k in ("id", "title", "coverage", "saved")}
+                    for f in files[:8]
+                ],
+                "more_files": max(0, len(files) - 8),
+            }
+        )
+    return {
+        "instructions": instructions[:PREVIEW_CHARS],
+        "instructions_truncated": len(instructions) > PREVIEW_CHARS,
+        "lesson_materials": groups,
+        "more_lessons": len(lessons) - len(groups),
+    }
+
+
 def checklist(archive, record_id):
     row = archive.db.execute(
         "SELECT * FROM records WHERE id=? AND source='lms' AND kind='assignment'",
@@ -109,17 +141,9 @@ def checklist(archive, record_id):
         raise ValueError("Unknown assignment")
     course = _numeric_field(row, "course")
     sources = [row]
-    materials = []
     material = assignment_material(archive, row)
     if material:
         sources.append(material)
-        materials = list(
-            archive.db.execute(
-                "SELECT * FROM records WHERE source='lms' AND scope=? AND parent=? AND kind='attachment'",
-                (material["scope"], material["key"]),
-            )
-        )
-        sources.extend(materials)
     comments = list(
         archive.db.execute(
             "SELECT * FROM records WHERE source='lms' AND scope=? AND kind='comment' ORDER BY published,id",
@@ -133,7 +157,7 @@ def checklist(archive, record_id):
         rid = ref.get("record_id") or ref.get("id")
         if rid and rid not in existing_ids:
             s = archive.db.execute(
-                "SELECT * FROM records WHERE id=?", (rid,)
+                f"SELECT * FROM records r WHERE r.id=? AND {VISIBLE_RECORD}", (rid,)
             ).fetchone()
             if s:
                 sources.append(s)
@@ -155,6 +179,7 @@ def checklist(archive, record_id):
     return {
         **{k: row[k] for k in ("id", "title", "channel", "state", "due")},
         "official": official,
+        **_lesson_context(archive, row, material),
         "requirements": list(reqs.values()),
         "course_guidance": [],
         "sources": [
@@ -171,7 +196,9 @@ def promises(archive):
 def mark(archive, kind, rid, key, done):
     if type(rid) is not int or type(done) is not bool or not isinstance(key, str):
         raise ValueError
-    row = archive.db.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+    row = archive.db.execute(
+        f"SELECT * FROM records r WHERE r.id=? AND {VISIBLE_RECORD}", (rid,)
+    ).fetchone()
     if row is None:
         raise ValueError
     if kind == "promise":
@@ -208,33 +235,47 @@ def mark(archive, kind, rid, key, done):
 
 
 def file_coverage(archive):
-    tracked = archive.db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_originals'"
-    ).fetchone()
-    coverage = {
-        r[0]: {"available": 0, "indexed": r[1]}
+    schema = {
+        r[0]
         for r in archive.db.execute(
-            f"SELECT source,count(*) FROM records r WHERE {VISIBLE_RECORD} AND kind IN ('attachment','linked attachment') GROUP BY source"
+            "SELECT name FROM sqlite_master WHERE name IN ('file_originals','by_file_version')"
         )
     }
+    tracked = "file_originals" in schema
+    # Older archives can be opened read-only before their first sync upgrades
+    # the schema. Without this hint SQLite may prefer the general kind index.
+    index = "INDEXED BY by_file_version" if "by_file_version" in schema else ""
+    # File versions must match the current record. Count all sources with
+    # one sparse index pass even when originals have not been initialized yet.
+    join = (
+        "LEFT JOIN file_originals f USING(source,scope,key,version)" if tracked else ""
+    )
+    saved = "count(f.version)" if tracked else "0"
+    coverage = {}
+    for source, historical, count, available in archive.db.execute(
+        f"""SELECT r.source, r.kind='archived attachment', count(*), {saved}
+            FROM records r {index} {join}
+            WHERE r.kind IN {FILE_KINDS} AND {VISIBLE_RECORD}
+            GROUP BY r.source, r.kind='archived attachment'"""
+    ):
+        group = coverage.setdefault(source, {"available": 0, "indexed": 0})
+        if historical:
+            group["retained"] = available
+        else:
+            group.update(indexed=count, available=available)
     # Handlog files are discovered from article links before download records exist.
     # Include known pending relationships in its denominator during the first import.
-    from .handlog_files import resources
+    from .sources.handlog_model import RESOURCE_MATCH, resources
 
     handbook = archive.db.execute(
-        "SELECT body FROM records WHERE source='handlog' AND kind='handbook article' AND (instr(body,'/attachments/') OR instr(body,'static.centraluniversity.ru'))"
+        """SELECT r.body FROM idx CROSS JOIN records r ON r.id=idx.rowid
+           WHERE idx MATCH ? AND r.source='handlog' AND r.kind='handbook article'""",
+        (RESOURCE_MATCH,),
     )
     known_links = sum(len(resources(article[0])) for article in handbook)
     if known_links:
         group = coverage.setdefault("handlog", {"available": 0, "indexed": 0})
         group["indexed"] = max(known_links, group["indexed"])
-    if not tracked:
-        return coverage
-    for s, n in archive.db.execute(
-        f"""SELECT r.source,count(*) FROM file_originals f JOIN records r USING(source,scope,key,version)
-        WHERE {VISIBLE_RECORD} AND r.kind IN ('attachment','linked attachment') GROUP BY r.source"""
-    ):
-        coverage[s]["available"] = n
     return coverage
 
 
@@ -242,34 +283,62 @@ def originals(archive, term="", source="", offset=0):
     if len(term) > 180 or offset < 0:
         raise ValueError
     coverage = file_coverage(archive)
-    if not any(item["available"] for item in coverage.values()):
-        return {"files": [], "total": 0, "offset": offset, "coverage": coverage}
-    archive.db.create_function("fold", 1, str.casefold, deterministic=True)
-    where = f"{VISIBLE_RECORD} AND r.kind IN ('attachment','linked attachment') AND (?='' OR r.source=?) AND (instr(fold(r.title),fold(?)) OR instr(fold(r.channel),fold(?)) OR ?='')"
-    args = (source, source, term, term, term)
-    query = (
-        " FROM file_originals f JOIN records r USING(source,scope,key,version) WHERE "
-        + where
+    total = sum(
+        item["available"] + item.get("retained", 0)
+        for key, item in coverage.items()
+        if not source or key == source
     )
+    result = {"files": [], "total": total, "offset": offset, "coverage": coverage}
+    if not total:
+        return result
+
+    # Start with the narrow manifest and reject hidden conversations before
+    # opening any large record. Only fold names when there is a search term.
+    filters = [VISIBLE_RECORD, f"doc.kind IN {FILE_KINDS}"]
+    args = []
+    if source:
+        filters.append("r.source=?")
+        args.append(source)
+    if term:
+        archive.db.create_function("fold", 1, str.casefold, deterministic=True)
+        filters.append("(instr(fold(doc.title),?) OR instr(fold(doc.channel),?))")
+        args += [term.casefold()] * 2
+    query = (
+        " FROM file_originals r CROSS JOIN records doc USING(source,scope,key,version) WHERE "
+        + " AND ".join(filters)
+    )
+    columns = "doc.id,doc.title,r.source,doc.kind,doc.channel,r.path,r.size"
+    if term:
+        columns += ",count(*) OVER () AS matches"
     rows = archive.db.execute(
-        "SELECT r.id,r.title,r.source,r.channel,f.path,f.size"
+        "SELECT "
+        + columns
         + query
-        + " ORDER BY r.source,r.channel,r.title,r.id LIMIT 40 OFFSET ?",
+        + " ORDER BY r.source,doc.channel,doc.title,doc.id LIMIT 40 OFFSET ?",
         (*args, offset),
     )
-    return {
-        "files": [dict(r) for r in rows],
-        "total": archive.db.execute("SELECT count(*)" + query, args).fetchone()[0],
-        "offset": offset,
-        "coverage": coverage,
-    }
+    files = [dict(row) for row in rows]
+    if term:
+        if files:
+            result["total"] = files[0]["matches"]
+            for file in files:
+                del file["matches"]
+        elif offset:
+            # There is no window row to carry the count on an out-of-range page.
+            result["total"] = archive.db.execute(
+                "SELECT count(*)" + query, args
+            ).fetchone()[0]
+        else:
+            result["total"] = 0
+    result["files"] = files
+    return result
 
 
 def file_path(archive, rid):
     from .library import original_path
 
     r = archive.db.execute(
-        "SELECT source,scope,key,version,title FROM records WHERE id=? AND kind IN ('attachment','linked attachment')",
+        f"SELECT source,scope,key,version,title FROM records r WHERE r.id=? AND {VISIBLE_RECORD} AND kind IN {FILE_KINDS}",
         (rid,),
     ).fetchone()
     if not r:

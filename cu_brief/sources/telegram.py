@@ -12,6 +12,7 @@ from ..common import PROXY, Problem, render
 from ..extract import attachment
 from ..file_io import max_bytes
 from ..library import original_path
+from ..progress import checkpoint
 from ..sync_modes import known
 
 
@@ -220,6 +221,7 @@ async def collect(scan, creds, full):
             raise Problem("Telegram session expired. Run cu-brief connect telegram")
         selected, found = set(creds.get("chats", [])), set()
         async for d in app.iter_dialogs():
+            checkpoint()
             if not (
                 d.id in selected
                 or creds.get("all_groups")
@@ -234,6 +236,7 @@ async def collect(scan, creds, full):
                 high = int(cursor or 0)
                 # Revisit the latest 100 IDs for edits. Older edits and deletions reconcile weekly.
                 async for m in app.iter_messages(d.entity, min_id=max(0, high - 100)):
+                    checkpoint()
                     high = max(high, m.id)
                     url = message_link(d.entity, m.id)
                     parent = await store_message(scan, scope, d.name, app, m, url)
@@ -242,6 +245,7 @@ async def collect(scan, creds, full):
                         and m.replies.replies
                     ):
                         async for reply in app.iter_messages(d.entity, reply_to=m.id):
+                            checkpoint()
                             await store_message(
                                 scan,
                                 scope,

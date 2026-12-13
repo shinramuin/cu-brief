@@ -77,7 +77,11 @@ class TimeOverlapTest(unittest.TestCase):
         before = tuple(db.execute("SELECT * FROM runs WHERE source='time'").fetchone())
         self.assertTrue(self.update())
         self.assertEqual(
-            self.events[-1], {"source": "time", "stage": "done", "records": 1}
+            self.events[-1],
+            {"source": "time", "stage": "done", "records": 1, "during_history": True},
+        )
+        self.assertTrue(
+            all(e.get("during_history") for e in self.events if "source" in e)
         )
         self.assertEqual(self.params[0]["since"], 1796742000000 - 1000)
         self.assertEqual(
@@ -118,4 +122,5 @@ class TimeOverlapTest(unittest.TestCase):
             fcntl.flock(live, fcntl.LOCK_EX)
             self.assertFalse(self.update())
             self.assertEqual(self.events[-1]["stage"], "busy")
+            self.assertNotIn("during_history", self.events[-1])
             self.assertEqual(self.params, [])

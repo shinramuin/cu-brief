@@ -101,3 +101,37 @@ class TimeThreadTest(unittest.TestCase):
         self.assertEqual(
             self.archive.db.execute("SELECT COUNT(*) FROM records").fetchone()[0], 3
         )
+
+    def test_missing_post_in_thread_order_rejects_targeted_refresh_before_download(
+        self,
+    ):
+        thread = self.routes["/posts/" + ROOT + "/thread"]
+        thread["order"] = [ROOT, REPLY, "m" * 26]
+        with (
+            patch.object(time, "Api", return_value=self.api),
+            self.assertRaises(Problem),
+        ):
+            time.refresh_thread(self.archive, {}, REPLY)
+        self.api.request.assert_not_called()
+
+    def test_targeted_reader_stops_on_a_partial_or_inconsistent_thread(self):
+        thread = self.routes["/posts/" + ROOT + "/thread"]
+        for field in ("next_post_id", "missing_reply", "wrong_chat"):
+            with (
+                self.subTest(field=field),
+                patch.object(time, "Api", return_value=self.api),
+            ):
+                thread["next_post_id"] = "next" if field == "next_post_id" else ""
+                self.posts[ROOT]["reply_count"] = 2 if field == "missing_reply" else 1
+                self.routes["/channels/" + CID]["id"] = (
+                    "elsewhere" if field == "wrong_chat" else CID
+                )
+                with self.assertRaises(Problem):
+                    time.refresh_thread(self.archive, {}, REPLY)
+                self.assertEqual(
+                    self.archive.db.execute("SELECT count(*) FROM records").fetchone()[
+                        0
+                    ],
+                    3,
+                )
+                self.api.request.assert_not_called()

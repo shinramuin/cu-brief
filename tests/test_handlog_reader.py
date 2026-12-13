@@ -127,3 +127,77 @@ class ReaderMigration(unittest.TestCase):
             get.return_value.__enter__.return_value = response
             self.assertEqual(download(OLD_FILE), b"%PDF-1")
             self.assertEqual(get.call_args.args[0], NEW_FILE)
+
+    def test_title_only_articles_are_valid_empty_docs_not_parser_failures(self):
+        from cu_brief.sources import handlog_reader as reader
+
+        def read(document):
+            payload = {
+                "id": ID,
+                "spaceId": SPACE,
+                "title": {"text": "Chapter"},
+                "editorContentObject": {"content": json.dumps(document)},
+            }
+            with patch.object(reader, "article_data", return_value=payload):
+                return reader.read(ROOT)
+
+        self.assertEqual(read({"type": "doc"}), ("Chapter", "", "empty"))
+        self.assertEqual(read({"type": "doc", "content": []}), ("Chapter", "", "empty"))
+        for malformed in (
+            None,
+            [],
+            {},
+            {"type": "doc", "content": None},
+            {"type": "doc", "otherContent": "Not empty"},
+            {"type": "unknown", "content": []},
+        ):
+            with self.subTest(malformed=malformed), self.assertRaises(Problem):
+                read(malformed)
+
+    def test_new_only_rechecks_failed_empty_pages_and_preserves_known_articles(self):
+        import tempfile
+
+        from cu_brief.archive import Archive
+
+        with tempfile.TemporaryDirectory() as path:
+            a = Archive(path)
+            try:
+                child = ROOT[:-1] + "a"
+                old = a.start("handlog")
+                old.put(
+                    "handbook", ROOT, "handbook article", "Folder", coverage="empty"
+                )
+                old.put("handbook", child, "handbook article", "Child", "Text")
+                old.issue(ROOT, "Unrecognized Handlog article format")
+                old.issue("unrelated", "Unrelated issue")
+                old.finish()
+                entries = [
+                    handlog.Entry(ROOT, "Folder", "", "Handbook", False),
+                    handlog.Entry(child, "Child", ROOT, "Folder", False),
+                ]
+                with (
+                    patch.object(handlog, "fetch", return_value=None),
+                    patch(
+                        "cu_brief.sources.handlog_reader.directory",
+                        return_value=entries,
+                    ),
+                    patch(
+                        "cu_brief.sources.handlog_reader.read",
+                        return_value=("Folder", "", "empty"),
+                    ) as read,
+                ):
+                    for _ in range(2):
+                        scan = a.start("handlog", new_only=True)
+                        handlog.sync(scan, {})
+                        self.assertTrue(scan.finish())
+                read.assert_called_once()
+                self.assertEqual(read.call_args.args[0], ROOT)
+                self.assertEqual(a.read(1)["coverage"], "directory")
+                self.assertIn("Child", a.read(1)["text"])
+                self.assertEqual(a.read(2)["text"], "Text")
+                self.assertEqual(
+                    a.status()["handlog"]["issues"],
+                    [{"scope": "unrelated", "detail": "Unrelated issue"}],
+                )
+            finally:
+                a.db.close()

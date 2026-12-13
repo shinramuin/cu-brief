@@ -1,6 +1,8 @@
 // Iced 0.13 buttons handle pointer input. Participate in Iced's native focus
 // traversal as well, so the very same actions work with Tab, Enter and Space.
 use crate::Message;
+mod field;
+pub use field::editable;
 use iced::{
     advanced::{
         layout, mouse, renderer,
@@ -18,6 +20,7 @@ use iced::{
 
 struct Control<'a, M> {
     focus_color: Color,
+    enabled: bool,
     child: Element<'a, M>,
     action: M,
     #[cfg(target_os = "linux")]
@@ -43,12 +46,14 @@ pub fn control<'a>(
     child: impl Into<Element<'a, Message>>,
     action: Message,
     focus_color: Color,
+    enabled: bool,
 ) -> Element<'a, Message> {
     named_control(
         action.focus_key(),
         child,
         action,
         focus_color,
+        enabled,
         Some(Message::clone),
     )
 }
@@ -57,10 +62,12 @@ pub fn named_control<'a, M: Clone + 'a>(
     child: impl Into<Element<'a, M>>,
     action: M,
     focus_color: Color,
+    enabled: bool,
     _accessibility_message: Option<fn(&M) -> Message>,
 ) -> Element<'a, M> {
     Element::new(Control {
         focus_color,
+        enabled,
         child: child.into(),
         action,
         #[cfg(target_os = "linux")]
@@ -97,7 +104,11 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Control<'_, M> {
     }
     fn operate(&self, t: &mut Tree, l: Layout<'_>, r: &Renderer, op: &mut dyn Operation) {
         let s = t.state.downcast_mut::<State>();
-        op.focusable(s, Some(&widget::Id::new(self.key.clone())));
+        // A temporary busy state must not destroy focus. Keep the current
+        // position for Tab, but skip disabled controls on a new traversal.
+        if self.enabled || s.focused {
+            op.focusable(s, Some(&widget::Id::new(self.key.clone())));
+        }
         #[cfg(target_os = "linux")]
         {
             use crate::accessibility::{Mark, CONTENT};
@@ -110,6 +121,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Control<'_, M> {
                         .accessibility_message
                         .map(|message| message(&self.action)),
                     focus: s.focused,
+                    disabled: !self.enabled,
                 },
                 None,
             );
@@ -178,9 +190,10 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Control<'_, M> {
             e,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
         ) {
-            s.focused = c.is_over(l.bounds()) && c.is_over(*v);
+            s.focused = (self.enabled || s.focused) && c.is_over(l.bounds()) && c.is_over(*v);
         }
-        if s.focused
+        if self.enabled
+            && s.focused
             && matches!(
                 &e,
                 Event::Keyboard(keyboard::Event::KeyPressed {
@@ -226,6 +239,21 @@ struct VisibleFocus {
     scroll: Option<(Rectangle, f32)>,
     target: Option<f32>,
 }
+fn scroll_target(offset: f32, viewport: f32, top: f32, height: f32) -> Option<f32> {
+    let bottom = top + height;
+    if top >= offset && bottom <= offset + viewport {
+        return None;
+    }
+    // At high zoom a result may be taller than the viewport. Keep its title
+    // and identity visible instead of jumping all the way to its last line.
+    let target = if top < offset || height + 6. > viewport {
+        top - 6.
+    } else {
+        bottom - viewport + 6.
+    };
+    Some(target.max(0.))
+}
+
 impl Operation<Option<f32>> for VisibleFocus {
     fn scrollable(
         &mut self,
@@ -246,11 +274,7 @@ impl Operation<Option<f32>> for VisibleFocus {
         if id == Some(&widget::Id::new("focused-control-bounds")) {
             if let Some((view, offset)) = self.scroll {
                 let top = bounds.y - view.y;
-                if top < offset {
-                    self.target = Some((top - 6.).max(0.));
-                } else if top + bounds.height > offset + view.height {
-                    self.target = Some((top + bounds.height - view.height + 6.).max(0.));
-                }
+                self.target = scroll_target(offset, view.height, top, bounds.height);
             }
         }
         children(self)
@@ -264,6 +288,10 @@ pub fn reveal() -> Task<Message> {
 }
 pub fn focus(key: String) -> Task<Message> {
     widget::operate(widget::operation::focusable::focus(widget::Id::new(key)))
+}
+
+pub fn focused_id() -> Task<widget::Id> {
+    widget::operate(widget::operation::focusable::find_focused())
 }
 
 struct CurrentKey(String);
@@ -289,4 +317,20 @@ impl Operation<Option<String>> for Current {
 }
 pub fn current_focus() -> Task<Option<String>> {
     widget::operate(Current::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_navigation_keeps_the_title_of_an_oversized_result_visible() {
+        let target = |top, height| scroll_target(200., 400., top, height);
+        assert_eq!(target(210., 90.), None);
+        assert_eq!(target(110., 20.), Some(104.));
+        assert_eq!(target(500., 200.), Some(306.));
+        assert_eq!(target(501., 630.), Some(495.));
+        assert_eq!(target(0., 500.), Some(0.));
+        assert_eq!(target(500., 397.), Some(494.));
+    }
 }

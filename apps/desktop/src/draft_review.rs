@@ -106,7 +106,7 @@ impl Review {
             } else {
                 b.style(button::secondary)
             };
-            crate::keyboard::named_control(label.to_owned(), b, action, ui.accent, None)
+            crate::keyboard::named_control(label.to_owned(), b, action, ui.accent, true, None)
         };
         let mut actions =
             row![control(l.t("Закрыть", "Close"), Choice::Close, false)].spacing(ui.gap(10.));

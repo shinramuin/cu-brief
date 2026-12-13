@@ -1,5 +1,7 @@
 """On-demand import options shared by the source and file readers."""
 
+import json
+
 PROFILES = ("text", "ocr", "all")
 
 
@@ -8,7 +10,11 @@ PROFILES = ("text", "ocr", "all")
 RETRYABLE_RECORD = """(
     (r.kind IN ('attachment','linked attachment') AND r.coverage IN ('unavailable','pending'))
     OR (r.kind IN ('assignment','email') AND r.coverage='partial')
-    OR (r.kind='handbook article' AND r.coverage='unavailable')
+    OR (r.kind='handbook article' AND (
+        r.coverage='unavailable' OR (r.coverage='empty' AND EXISTS(
+            SELECT 1 FROM issues i WHERE i.source='handlog' AND i.scope=r.key
+        ))
+    ))
 )"""
 
 
@@ -22,6 +28,22 @@ def known(scan, scope, key):
         ).fetchone()
         is not None
     )
+
+
+def known_keys(scan, scope, keys):
+    """Check a page of candidate keys without walking a whole source or scope."""
+    if not keys or not scan.new_only:
+        return set()
+    # Tiny deltas are cheaper as direct point lookups than JSON setup.
+    if len(keys) <= 8:
+        return {key for key in keys if known(scan, scope, key)}
+    rows = scan.db.execute(
+        f"""SELECT r.key FROM json_each(?) k CROSS JOIN records r
+            ON r.source=? AND r.scope=? AND r.key=k.value
+            WHERE NOT {RETRYABLE_RECORD}""",
+        (json.dumps(list(keys)), scan.source, str(scope)),
+    )
+    return {row[0] for row in rows}
 
 
 def pending_downloads(scan, scope, parent):

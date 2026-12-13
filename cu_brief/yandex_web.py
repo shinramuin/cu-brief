@@ -1,8 +1,8 @@
 """Read the web services using the student's interactive Yandex 360 session."""
 
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
-from .common import Api, Problem, checked, same_origin
+from .common import Api, Problem, SessionExpired, checked, same_origin, yandex_sign_in
 
 BASE = {"mail": "https://mail.yandex.ru", "yandex": "https://calendar.yandex.ru"}
 
@@ -13,20 +13,15 @@ def page(api, path="/"):
         with api.http.get(url, timeout=(8, 20), allow_redirects=False) as res:
             if res.is_redirect:
                 target = urljoin(url, res.headers["Location"])
-                location = urlsplit(target)
-                if location.scheme == "https" and (
-                    location.netloc == "passport.yandex.ru"
-                    or (
-                        location.netloc == "id.yandex.ru"
-                        and location.path.rstrip("/") == "/auth"
-                    )
-                ):
+                if yandex_sign_in(target):
                     name = "mail" if api.base == BASE["mail"] else "yandex"
-                    raise Problem(
+                    raise SessionExpired(
                         f"Yandex session expired. Run cu-brief connect {name}"
                     )
                 url = same_origin(api.base, target)
                 continue
+            if res.status_code == 401:
+                raise SessionExpired("Yandex session expired (HTTP 401). Sign in again")
             checked(res)
             return res.text
     raise Problem("Yandex sign-in redirect did not finish")

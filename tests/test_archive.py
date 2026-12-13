@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from cu_brief.archive import Archive
 from cu_brief.attention import ZONE, attention, brief
-from cu_brief.common import Problem, render, safe_url, same_origin, session
+from cu_brief.common import Problem, clean, render, safe_url, same_origin, session
 from cu_brief.extract import attachment
 from cu_brief.sources import lms, telegram, time, yandex
 
@@ -219,6 +219,30 @@ END:VCALENDAR"""
         with session() as http:
             self.assertFalse(http.trust_env)
 
+    def test_normalization_keeps_the_allowed_targets_and_redacts_mixed_case_links(self):
+        examples = [
+            ("HTTPS://example.org/a?detail=discard", "https://example.org/a"),
+            ("https://@example.org/path", "[private link]"),
+            ("Authorization: Basic discard", "Authorization=[redacted]"),
+            ("API Bеta\nBEARER discard", "API Bеta\nBEARER [redacted]"),
+            (
+                "Встреча https://calendar.yandex.ru/?date=2026-03-10",
+                "Встреча https://calendar.yandex.ru/?date=2026-03-10",
+            ),
+            (
+                "https://mail.yandex.ru/#message/123",
+                "https://mail.yandex.ru/#message/123",
+            ),
+            ("Без ссылок · Exam: Monday", "Без ссылок · Exam: Monday"),
+            ("access_token = discard", "access_token=[redacted]"),
+            ("Authorization: Bearer discard", "Authorization=[redacted]"),
+            ("HTTP://example.org/x", "[private link]"),
+        ]
+        for raw, expected in examples:
+            with self.subTest(raw=raw):
+                self.assertEqual(clean(raw), expected)
+                self.assertEqual(clean(expected), expected)
+
 
 class FakeApi:
     def __init__(self, replies):
@@ -254,6 +278,23 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(
             api.calls, [("/api/v4/users/user/channels", {"include_deleted": "true"})]
         )
+
+    def test_time_rejects_malformed_or_conflicting_membership_before_reconciliation(
+        self,
+    ):
+        live = {"id": "p", "type": "O", "name": "course"}
+        for update in (
+            {"id": " "},
+            {"name": "\n"},
+            {"delete_at": "0"},
+            {"delete_at": False},
+            {"delete_at": -1},
+            {"delete_at": 1},
+            {"type": "D"},
+        ):
+            api = FakeApi([[live, {**live, **update}]])
+            with self.subTest(update=update), self.assertRaises(Problem):
+                time.discover(api, "user")
 
     def test_lms_course_pagination_and_reported_gap(self):
         api = FakeApi(

@@ -1,21 +1,26 @@
 """Import the published CU Handlog mirror and its article directory."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, nullcontext
+from threading import Lock, local
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, SoupStrainer
 
 from ..common import Problem, checked, reason, safe_url, session
+from ..progress import checkpoint, submit_read, track
 from ..sync_modes import known
 from .handlog_model import ARTICLE, BASE, READER, SCOPE, SEED, Entry
 
 
-def fetch(path):
+def fetch(path, client=None):
     if not ARTICLE.fullmatch(path):
         raise Problem("Unexpected handbook article path")
+    checkpoint()
     with (
-        session() as client,
-        client.get(
+        session() if client is None else nullcontext(client) as http,
+        http.get(
             BASE + path,
             headers={"User-Agent": "CU-Brief-Handbook/0.1"},
             timeout=(10, 25),
@@ -138,6 +143,19 @@ def read_article(path, document):
     )
 
 
+def _article_reads(pool, load, queue, workers):
+    """Keep only the active reads outstanding so stopping joins at most one batch."""
+    pending = {}
+    while queue or pending:
+        while queue and len(pending) < workers:
+            checkpoint()
+            entry = queue.popleft()
+            pending[submit_read(pool, load, entry)] = entry
+        ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in ready:
+            yield pending.pop(future), future
+
+
 def sync(scan, creds, full=False):
     seed = fetch(SEED)
     if seed is None:
@@ -146,6 +164,13 @@ def sync(scan, creds, full=False):
         entries = handlog_reader.directory()
     else:
         entries = catalog(seed)
+    failed_paths = {
+        row[0]
+        for row in scan.db.execute(
+            "SELECT DISTINCT scope FROM issues WHERE source='handlog'"
+        )
+        if ARTICLE.fullmatch(row[0])
+    }
     unavailable = 0
     failures = 0
     children = {}
@@ -153,9 +178,21 @@ def sync(scan, creds, full=False):
         for entry in entries:
             children.setdefault(entry.parent, []).append(entry)
 
+    worker = local()
+    opening = Lock()
+
+    def connection():
+        # Reuse the transport only. Each active thread owns its own anonymous
+        # session and no response cookies carry into the next article.
+        if not hasattr(worker, "client"):
+            with opening:
+                worker.client = clients.enter_context(session())
+        worker.client.cookies.clear()
+        return worker.client
+
     def load(entry):
         if seed is None:
-            title, text, coverage = handlog_reader.read(entry.path)
+            title, text, coverage = handlog_reader.read(entry.path, connection())
             if not text and entry.path in children:
                 body = "\n".join(
                     f"{e.title} ({READER}{e.path})" for e in children[entry.path]
@@ -163,12 +200,15 @@ def sync(scan, creds, full=False):
                 return title, body, "directory"
             return title, text, coverage
         return read_article(
-            entry.path, seed if entry.path == SEED else fetch(entry.path)
+            entry.path, seed if entry.path == SEED else fetch(entry.path, connection())
         )
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        future_entries = {}
+    workers = 3
+    # Exit the pool (including outstanding reads on Stop) before the clients.
+    with ExitStack() as clients, ThreadPoolExecutor(max_workers=workers) as pool:
+        queue = deque()
         for entry in entries:
+            checkpoint()
             if known(scan, SCOPE, entry.path):
                 continue
             if entry.unavailable:
@@ -191,10 +231,12 @@ def sync(scan, creds, full=False):
                     coverage="unavailable",
                 )
             else:
-                future_entries[pool.submit(load, entry)] = entry
+                queue.append(entry)
         scan.db.commit()
-        for count, future in enumerate(as_completed(future_entries), 1):
-            entry = future_entries.pop(future)
+        completed = track(
+            "articles", _article_reads(pool, load, queue, workers), total=len(queue)
+        )
+        for count, (entry, future) in enumerate(completed, 1):
             try:
                 title, body, coverage = future.result()
             except Exception as exc:  # noqa: BLE001 - collect independent article worker failures
@@ -212,24 +254,41 @@ def sync(scan, creds, full=False):
                 parent=entry.parent,
                 coverage=coverage,
             )
+            if entry.path in failed_paths:
+                # A successful re-read resolves this page even on a new-only
+                # scan or when a different article is still unavailable.
+                scan.db.execute(
+                    "DELETE FROM issues WHERE source='handlog' AND scope=?",
+                    (entry.path,),
+                )
             if count % 12 == 0:
                 scan.db.commit()
         scan.db.commit()
     from ..handlog_files import preserve_current
 
-    files = preserve_current(scan)
+    files = preserve_current(scan, force=full)
+    if not failures:
+        # Even the incremental pass checks files linked by previously seen articles.
+        # Retire the older aggregate only when its scope has been checked.
+        scan.previous_issues.update(
+            (SCOPE, row[0])
+            for row in scan.db.execute(
+                """SELECT detail FROM issues WHERE source='handlog' AND scope=?
+                   AND detail GLOB '[0-9]* linked handbook files could not be saved.'""",
+                (SCOPE,),
+            )
+        )
     if files["failed"]:
         scan.issue(
             SCOPE, f"{files['failed']} linked handbook files could not be saved."
         )
     if not failures:
         scan.complete(SCOPE)
-        if seed is None:
+        if not scan.new_only:
             scan.db.execute(
-                "DELETE FROM issues WHERE source='handlog' AND scope='account' AND detail=?",
-                (
-                    "Redirect received. Reconnect in the browser if your session expired",
-                ),
+                """DELETE FROM handlog_file_retries WHERE version NOT IN (
+                     SELECT version FROM records WHERE source='handlog' AND kind='attachment'
+                     AND coverage='unavailable' AND coverage NOT IN ('text','directory'))"""
             )
     if unavailable:
         scan.issue(

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .common import Problem
 from .file_io import max_bytes
+from .progress import checkpoint
 
 
 class DiskReserve(Problem):
@@ -54,8 +55,13 @@ def original_path(archive, source, scope, key, version):
         if "no such table: file_originals" in str(exc):
             return None
         raise
-    if row:
-        path = (archive.folder / "files" / row[0]).absolute()
+    return manifest_path(archive, row[0] if row else None)
+
+
+def manifest_path(archive, relative):
+    """Validate a version-matched file path from a single or joined manifest lookup."""
+    if relative is not None:
+        path = (archive.folder / "files" / relative).absolute()
         root = archive.folder.absolute() / "files"
         if not path.is_relative_to(root) or ".." in path.relative_to(root).parts:
             raise Problem("Invalid file library path")
@@ -146,6 +152,7 @@ def _store_object(root, data):
         size = 0
         with _incoming(root / ".objects") as tmp:
             for chunk in response.iter_content(256 * 1024):
+                checkpoint()
                 size += len(chunk)
                 _check_cap(size, cap)
                 _check_space(root, len(chunk), reserve)
@@ -164,11 +171,47 @@ def _store_object(root, data):
 
 def save_original(archive, source, scope, key, version, name, data, *, channel=""):
     """Save bytes or a context-managed, streaming HTTP response; return the visible path."""
-    identity = tuple(map(str, (source, scope, key, version)))
     root = (archive.folder / "files").absolute()
     _private_directory(root)
     _private_directory(root / ".objects")
     obj, digest, size = _store_object(root, data)
+    return _publish_reference(
+        archive, source, scope, key, version, name, channel, obj, digest, size
+    )
+
+
+def share_original(archive, source, scope, key, version, name, channel, prior):
+    """Give an exact-version reference its own link to a verified library object."""
+    src = original_path(archive, source, prior["scope"], prior["key"], version)
+    if not src:
+        return None
+    digest, size = archive.db.execute(
+        "SELECT sha256,size FROM file_originals WHERE source=? AND scope=? AND key=? AND version=?",
+        (source, prior["scope"], prior["key"], str(version)),
+    ).fetchone()
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise Problem("Invalid file library digest")
+    root = (archive.folder / "files").absolute()
+    _private_directory(root / ".objects")
+    obj = _object_path(root, digest)
+    if not obj.is_file() or not src.samefile(obj):
+        return None
+    with obj.open("rb") as f:
+        if (
+            os.fstat(f.fileno()).st_size != size
+            or hashlib.file_digest(f, "sha256").hexdigest() != digest
+        ):
+            raise Problem("Saved file no longer matches its library digest")
+    return _publish_reference(
+        archive, source, scope, key, version, name, channel, obj, digest, size
+    )
+
+
+def _publish_reference(
+    archive, source, scope, key, version, name, channel, obj, digest, size
+):
+    identity = tuple(map(str, (source, scope, key, version)))
+    root = (archive.folder / "files").absolute()
     source_dir = root / _segment(source)
     _private_directory(source_dir)
     label = _segment(channel or scope)

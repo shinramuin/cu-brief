@@ -1,10 +1,14 @@
 // Iced 0.13 does not publish an AT-SPI tree. Read semantic labels and bounds
 // from the actual widget layout when a Linux accessibility client connects.
+use crate::archive_ui::{Action as SearchAction, INPUT};
+use crate::reader_ui::{Action as ReadAction, Field};
 use crate::{keyboard, views, App, Message};
 use accesskit::{
     Action, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Node, NodeId,
     Rect, Role, TreeId, TreeInfo, TreeUpdate,
 };
+use cu_brief_desktop::assessments::Action as PlanAction;
+use cu_brief_desktop::calendar::Action as CalendarAction;
 use iced::{
     advanced::widget::{self, operation::Outcome, Operation},
     futures::channel::mpsc,
@@ -31,6 +35,7 @@ pub struct Mark {
     pub action: Option<Message>,
     pub bounds: Rectangle,
     pub focus: bool,
+    pub disabled: bool,
 }
 #[derive(Clone)]
 struct Dispatch(mpsc::UnboundedSender<Message>);
@@ -88,8 +93,23 @@ impl Access {
             return Task::none();
         };
         match r.action {
-            Action::SetValue if matches!(action, Message::Edit(crate::Edit::Hex(_, _))) => {
+            Action::SetValue
+                if matches!(
+                    action,
+                    Message::Edit(crate::Edit::Hex(_, _))
+                        | Message::Archive(SearchAction::Input(_))
+                        | Message::Reader(ReadAction::Input(_, _))
+                ) =>
+            {
                 match (action, r.data) {
+                    (
+                        Message::Reader(ReadAction::Input(field, _)),
+                        Some(accesskit::ActionData::Value(v)),
+                    ) => Task::done(Message::Reader(ReadAction::Input(*field, v.into_string()))),
+                    (
+                        Message::Archive(SearchAction::Input(_)),
+                        Some(accesskit::ActionData::Value(v)),
+                    ) => Task::done(Message::Archive(SearchAction::Input(v.into_string()))),
                     (
                         Message::Edit(crate::Edit::Hex(k, _)),
                         Some(accesskit::ActionData::Value(v)),
@@ -97,7 +117,14 @@ impl Access {
                     _ => Task::none(),
                 }
             }
-            Action::Click if !matches!(action, Message::Edit(crate::Edit::Hex(_, _))) => {
+            Action::Click
+                if !matches!(
+                    action,
+                    Message::Edit(crate::Edit::Hex(_, _))
+                        | Message::Archive(SearchAction::Input(_))
+                        | Message::Reader(ReadAction::Input(_, _))
+                ) =>
+            {
                 Task::done(action.clone())
             }
             Action::Focus => keyboard::focus(action.focus_key()).chain(keyboard::reveal()),
@@ -163,13 +190,24 @@ impl Operation<Vec<Mark>> for Collect {
         let action = cu_brief_desktop::preferences::Ink::ALL
             .into_iter()
             .find(|k| id == Some(&widget::Id::new(format!("color-{k:?}"))))
-            .map(|k| Message::Edit(crate::Edit::Hex(k, String::new())));
+            .map(|k| Message::Edit(crate::Edit::Hex(k, String::new())))
+            .or_else(|| {
+                [Field::Find, Field::Page]
+                    .into_iter()
+                    .find(|f| id == Some(&widget::Id::new(f.id())))
+                    .map(|f| Message::Reader(ReadAction::Input(f, String::new())))
+            })
+            .or_else(|| {
+                (id == Some(&widget::Id::new(INPUT)))
+                    .then(|| Message::Archive(SearchAction::Input(String::new())))
+            });
         if let Some(action) = action {
             self.marks.push(Mark {
                 text: String::new(),
                 level: 0,
                 bounds: self.input_bounds,
                 focus: state.is_focused(),
+                disabled: false,
                 action: Some(action),
             });
         }
@@ -198,6 +236,7 @@ pub fn publish(app: &mut App, marks: Vec<Mark>) {
     root.set_language(app.language().t("ru", "en"));
     let mut counts = HashMap::<String, usize>::new();
     let mut actions = HashMap::new();
+    let mut agenda_days = None;
     for m in marks {
         let identity = m
             .action
@@ -212,6 +251,9 @@ pub fn publish(app: &mut App, marks: Vec<Mark>) {
         let id = NodeId(hash.finish().max(1));
         let role = match m.action.as_ref() {
             Some(Message::Edit(crate::Edit::Hex(_, _))) => Role::TextInput,
+            Some(Message::Archive(SearchAction::Input(_))) => Role::SearchInput,
+            Some(Message::Reader(ReadAction::Input(Field::Find, _))) => Role::SearchInput,
+            Some(Message::Reader(ReadAction::Input(Field::Page, _))) => Role::TextInput,
             Some(Message::Navigate(_)) => Role::Tab,
             Some(Message::OpenSource(_) | Message::OpenMeeting(_)) => Role::Link,
             Some(_) => Role::Button,
@@ -221,21 +263,185 @@ pub fn publish(app: &mut App, marks: Vec<Mark>) {
         let mut node = Node::new(role);
         let mut label = m.text;
         if let Some(msg) = m.action {
-            node.add_action(Action::Focus);
-            if matches!(msg, Message::Edit(crate::Edit::Hex(_, _))) {
-                node.add_action(Action::SetValue);
+            if m.disabled {
+                node.set_disabled();
             } else {
-                node.add_action(Action::Click);
+                node.add_action(Action::Focus);
+                if matches!(
+                    msg,
+                    Message::Edit(crate::Edit::Hex(_, _))
+                        | Message::Archive(SearchAction::Input(_))
+                        | Message::Reader(ReadAction::Input(_, _))
+                ) {
+                    node.add_action(Action::SetValue);
+                } else {
+                    node.add_action(Action::Click);
+                }
             }
             match &msg {
                 Message::Navigate(p) => {
                     label = views::page_name(*p, app.language()).into();
                     node.set_selected(*p == app.page);
                 }
+                Message::Archive(SearchAction::Input(_)) if app.search.query.chat_picker => {
+                    label = app
+                        .language()
+                        .t("Название переписки", "Conversation name")
+                        .into();
+                    node.set_value(app.search.directory.filter.clone());
+                }
+                Message::Archive(SearchAction::ChatCategory(category)) => {
+                    node.set_selected(*category == app.search.directory.category);
+                }
+                Message::Archive(SearchAction::ReviewHours(hours)) => {
+                    node.set_selected(app.search.query.review.is_some_and(|q| q.hours == *hours));
+                }
+                Message::Archive(SearchAction::ReviewSource(source)) => {
+                    node.set_selected(app.search.query.review.is_some_and(|q| q.source == *source));
+                }
+                Message::Archive(SearchAction::Input(_)) => {
+                    label = app.language().t("Поиск по архиву", "Search archive").into();
+                    node.set_value(app.search.query.text.clone());
+                }
+                Message::Archive(SearchAction::Source(key)) => {
+                    node.set_selected(*key == app.search.query.source)
+                }
+                Message::Archive(SearchAction::Phrase) => {
+                    node.set_selected(app.search.query.phrase)
+                }
+                Message::Archive(SearchAction::Numbers) => {
+                    node.set_selected(app.search.query.whole_numbers)
+                }
+                Message::Archive(SearchAction::Filters) => {
+                    node.set_expanded(app.search.filters_open)
+                }
+                Message::Archive(SearchAction::Formats) => {
+                    node.set_expanded(app.search.formats_open)
+                }
+                Message::Archive(SearchAction::Format(kind)) => {
+                    node.set_selected(*kind == app.search.query.file_type)
+                }
+                Message::Archive(SearchAction::NameOnly) => {
+                    node.set_selected(app.search.query.name_only)
+                }
+                Message::Reader(ReadAction::Open(field)) => {
+                    node.set_expanded(app.reader.as_ref().is_some_and(|r| r.field == Some(*field)));
+                }
+                Message::Reader(ReadAction::Input(field, _)) => {
+                    if let Some(reader) = &app.reader {
+                        let (name, value) = match field {
+                            Field::Find => (
+                                app.language().t("Поиск в тексте", "Find in text"),
+                                &reader.draft,
+                            ),
+                            Field::Page => (
+                                app.language().t("Номер страницы", "Page number"),
+                                &reader.number,
+                            ),
+                        };
+                        label = name.into();
+                        node.set_value(value.clone());
+                    }
+                }
+                Message::Reader(ReadAction::Switch(mode)) => {
+                    node.set_selected(app.reader.as_ref().is_some_and(|r| r.mode == *mode))
+                }
+                Message::Archive(SearchAction::Files) => {
+                    node.set_selected(app.search.query.files_only)
+                }
+                Message::Archive(SearchAction::Course(action)) => {
+                    use cu_brief_desktop::catalog::Choice;
+                    match action {
+                        Choice::Assignments => node.set_selected(app.search.query.assignments_only),
+                        Choice::Select(place) => {
+                            node.set_selected(app.search.query.within == *place)
+                        }
+                        _ => {}
+                    }
+                }
+                Message::Scores(crate::score_ui::Action::Filter(filter)) => {
+                    node.set_selected(*filter == app.scores.filter)
+                }
+                Message::Scores(crate::score_ui::Action::ShowWork) => {
+                    node.set_expanded(app.scores.work_open)
+                }
+                Message::Scores(crate::score_ui::Action::Group(id)) => {
+                    node.set_expanded(app.scores.expanded.contains(id))
+                }
+                Message::Scores(crate::score_ui::Action::ShowSources) => {
+                    node.set_expanded(app.scores.sources)
+                }
+                Message::Calendar(action) => match action {
+                    CalendarAction::Toggle => node.set_expanded(app.calendar.open),
+                    CalendarAction::Day(day) => {
+                        node.set_selected(Some(*day) == app.calendar.selected);
+                        label = app
+                            .language()
+                            .agenda_date(*day, app.data.calendar.count(*day));
+                    }
+                    CalendarAction::Month(month) => {
+                        label = format!(
+                            "{} · {}",
+                            app.language().t("Перейти к месяцу", "Go to month"),
+                            app.language().month(*month)
+                        );
+                    }
+                    CalendarAction::Previous => {
+                        label = app.language().t("Предыдущий день", "Previous day").into()
+                    }
+                    CalendarAction::Next => {
+                        label = app.language().t("Следующий день", "Next day").into()
+                    }
+                    CalendarAction::Reset => {}
+                },
+                Message::Plan(action) => match action {
+                    PlanAction::Scope(s) => node.set_selected(*s == app.plan.scope),
+                    PlanAction::Day(day) => {
+                        node.set_selected(Some(*day) == app.plan.selected);
+                        let days = agenda_days.get_or_insert_with(|| app.plan.list(&app.data).days);
+                        label = app
+                            .language()
+                            .agenda_date(*day, days.get(day).copied().unwrap_or_default());
+                    }
+                    PlanAction::Month(day) => {
+                        label = format!(
+                            "{} · {}",
+                            app.language().t("Перейти к месяцу", "Go to month"),
+                            app.language().month(*day)
+                        );
+                    }
+                    PlanAction::TogglePicker => node.set_expanded(app.plan.picker),
+                    PlanAction::ToggleAll => node.set_expanded(app.plan.more),
+                    PlanAction::ToggleOverdue => node.set_expanded(app.plan.overdue),
+                    PlanAction::ClearDate => {}
+                },
+                Message::Sync(None)
+                    if app.page == crate::Page::Day
+                        && app.saved.sync.history
+                            != cu_brief_desktop::sync_progress::History::Saved =>
+                {
+                    label = app.language().t("Обновить архив", "Refresh archive").into();
+                }
+                Message::Sync(Some(key)) | Message::Connect(key) if *key != "account" => {
+                    let l = app.language();
+                    label = format!("{} · {}", l.source(key), label);
+                }
+                Message::ToggleSourceInfo(key, info) => {
+                    label = format!("{} · {}", app.language().source(key), label);
+                    node.set_expanded(app.open_source_info.contains(&(*key, *info)));
+                }
+                Message::Discussion(crate::discussion::Action::Toggle) => {
+                    node.set_expanded(app.discussion.open)
+                }
+                Message::Discussion(crate::discussion::Action::Post(id)) => {
+                    node.set_expanded(app.discussion.expanded == Some(*id))
+                }
+                Message::ToggleEarlierFiles => node.set_expanded(app.show_earlier_files),
                 Message::ToggleLessonMaterials => node.set_expanded(app.show_lessons),
                 Message::ToggleLessonNotes(id) => node.set_expanded(app.lesson_notes.contains(id)),
                 Message::ToggleFileOptions(id) => node.set_expanded(app.file_options == Some(*id)),
                 Message::ToggleRecordDetails => node.set_expanded(app.record_details),
+                Message::ToggleMailText => node.set_expanded(app.show_mail_text),
                 Message::MoreDeadlines => node.set_expanded(app.more),
                 Message::TogglePast => node.set_expanded(app.show_past),
                 Message::ToggleOverdue => node.set_expanded(app.overdue),
@@ -267,7 +473,7 @@ pub fn publish(app: &mut App, marks: Vec<Mark>) {
                 Message::Edit(crate::Edit::Advanced) => node.set_expanded(app.editor.advanced),
                 Message::Edit(crate::Edit::Picker) => node.set_expanded(app.editor.picker),
                 Message::Edit(crate::Edit::Menu) => {
-                    node.set_expanded(app.nav_open);
+                    node.set_expanded(app.menu_return.is_some());
                 }
                 Message::Edit(crate::Edit::Section(s)) => {
                     node.set_selected(*s == app.editor.section)
@@ -286,6 +492,7 @@ pub fn publish(app: &mut App, marks: Vec<Mark>) {
                         Edit::Horizon(v) => Some(*v == p.dashboard.horizon),
                         Edit::Zone(v) => Some(*v == p.dates.zone),
                         Edit::Clock(v) => Some(*v == p.dates.twelve),
+                        Edit::SundayFirst(v) => Some(*v == p.dates.sunday_first),
                         Edit::Interval(v) => Some(*v == p.reread_secs),
                         Edit::Contrast => Some(p.appearance.high_contrast),
                         Edit::Order => Some(p.dashboard.calendar_first),
@@ -321,7 +528,9 @@ pub fn publish(app: &mut App, marks: Vec<Mark>) {
                 Message::Language(l) => node.set_selected(*l == app.language()),
                 _ => {}
             }
-            actions.insert(id, msg);
+            if !m.disabled {
+                actions.insert(id, msg);
+            }
         }
         if m.level > 0 {
             node.set_level(m.level);
@@ -406,6 +615,7 @@ impl Widget<Message, Theme, Renderer> for Label<'_> {
                 bounds: l.bounds(),
                 action: None,
                 focus: false,
+                disabled: false,
             },
             None,
         );

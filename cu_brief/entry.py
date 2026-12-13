@@ -6,13 +6,22 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+from .archive import VISIBLE_RECORD
+from .attachments import archived_files, can_open, file_info, set_original
+from .catalog import record_path
 from .common import Problem
+from .discussion import message_preview, nearby_anchor, thread_page
 from .library import original_path
-from .study import file_path
-from .submission_evidence import assignment_location, assignment_material
+from .mail_view import MAX_BODY, mail_preview
+from .submission_evidence import (
+    assignment_assets,
+    assignment_location,
+    assignment_material,
+    task_parts,
+)
 
 FIELD = re.compile(r"^([a-zA-Z][\w.-]*):(?: |$)(.*)")
-TEXT_QUALITY = {"text": 2, "partial": 1}
+PREVIEW_CHARS = 3500
 PROSE = {
     "description",
     "viewContent",
@@ -21,30 +30,6 @@ PROSE = {
     "markdown",
     "instruction",
     "instructions",
-}
-# Only document and media formats are opened directly. Scripts and unknown file
-# types can still be located in the user's file manager.
-VIEWABLE = {
-    ".pdf",
-    ".txt",
-    ".md",
-    ".csv",
-    ".ipynb",
-    ".docx",
-    ".xlsx",
-    ".pptx",
-    ".odt",
-    ".ods",
-    ".odp",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".webp",
-    ".gif",
-    ".mp3",
-    ".wav",
-    ".mp4",
-    ".webm",
 }
 
 
@@ -85,45 +70,6 @@ def fields(body):
     return result
 
 
-def archived_files(archive, source, parents, shared=()):
-    files = {}
-    for s, k in dict.fromkeys(parents):
-        for f in archive.db.execute(
-            """SELECT id,key,title,version,coverage FROM records
-                WHERE source=? AND scope=? AND parent=? AND kind IN ('attachment','linked attachment')
-                ORDER BY id""",
-            (source, s, k),
-        ):
-            identity = f["id"]
-            if (s, k) in shared and "/file/" in f["key"]:
-                identity = (f["key"].rsplit("/file/", 1)[1], f["version"])
-            info = files.setdefault(
-                identity,
-                {
-                    "id": f["id"],
-                    "title": f["title"],
-                    "coverage": f["coverage"],
-                    "saved": False,
-                    "viewable": False,
-                    "original_id": None,
-                    "comment": k.startswith("comment/"),
-                },
-            )
-            if TEXT_QUALITY.get(f["coverage"], 0) > TEXT_QUALITY.get(
-                info["coverage"], 0
-            ):
-                info.update(id=f["id"], coverage=f["coverage"])
-            if not info["saved"]:
-                path = original_path(archive, source, s, f["key"], f["version"])
-                if path:
-                    info.update(
-                        saved=True,
-                        original_id=f["id"],
-                        viewable=can_open(path),
-                    )
-    return list(files.values())
-
-
 def theme_key(lesson):
     # Older archive rows store the topic relationship in their canonical LMS URL.
     if re.fullmatch(r"theme/\d+", lesson["parent"]):
@@ -132,6 +78,41 @@ def theme_key(lesson):
     if match and lesson["key"] == f"lesson/{match[2]}":
         return f"theme/{match[1]}"
     return None
+
+
+def lesson_blocks(archive, scope, lesson_key):
+    parents = [(scope, lesson_key)]
+    notes = []
+    for m in archive.db.execute(
+        """SELECT id,key,substr(body,1,4096) body FROM records
+           WHERE source='lms' AND scope=? AND parent=? AND kind='material' ORDER BY id""",
+        (scope, lesson_key),
+    ):
+        # Presentation, media and text blocks belong to the lesson. Other graded
+        # exercises and their submissions belong to their own assignment.
+        data = fields(m["body"])
+        if data.get("discriminator") not in {
+            "markdown",
+            "file",
+            "audio",
+            "video",
+            "videoPlatform",
+            "image",
+        }:
+            continue
+        parents.append((scope, m["key"]))
+        if data.get("discriminator") == "markdown":
+            text = "\n\n".join(
+                prose(m["body"], {"viewContent", "description", "text", "markdown"})
+            )
+            if text:
+                notes.append(
+                    {
+                        "id": m["id"],
+                        "preview": text[:320] + ("…" if len(text) > 320 else ""),
+                    }
+                )
+    return parents, notes
 
 
 def lesson_resources(archive, task):
@@ -150,37 +131,7 @@ def lesson_resources(archive, task):
     for r in lessons:
         if r["key"] != current and (not topic or theme_key(r) != topic):
             continue
-        parents = [(scope, r["key"])]
-        notes = []
-        for m in archive.db.execute(
-            """SELECT id,key,substr(body,1,4096) body FROM records
-               WHERE source='lms' AND scope=? AND parent=? AND kind='material' ORDER BY id""",
-            (scope, r["key"]),
-        ):
-            # Presentation, media and text blocks belong to the lesson. Other graded
-            # exercises and their submissions belong to their own assignment.
-            data = fields(m["body"])
-            if data.get("discriminator") not in {
-                "markdown",
-                "file",
-                "audio",
-                "video",
-                "videoPlatform",
-                "image",
-            }:
-                continue
-            parents.append((scope, m["key"]))
-            if data.get("discriminator") == "markdown":
-                text = "\n\n".join(
-                    prose(m["body"], {"viewContent", "description", "text", "markdown"})
-                )
-                if text:
-                    notes.append(
-                        {
-                            "id": m["id"],
-                            "preview": text[:320] + ("…" if len(text) > 320 else ""),
-                        }
-                    )
+        parents, notes = lesson_blocks(archive, scope, r["key"])
         files = archived_files(archive, "lms", parents)
         if notes or files:
             groups.append(
@@ -195,6 +146,15 @@ def lesson_resources(archive, task):
     return sorted(groups, key=lambda group: not group["current"])
 
 
+def assignment_instructions(exercise, material):
+    """Keep uploaded answers out of the exercise and the agent's task briefing."""
+    parts = prose(material["body"], PROSE) if material else []
+    parts.extend(prose(exercise, PROSE))
+    if not fields(exercise) and exercise.strip():
+        parts.append(exercise.strip())
+    return "\n\n".join(dict.fromkeys(parts))
+
+
 def activity_name(body):
     # The LMS grades tasks by activity. Its exercise discriminator selects a form renderer.
     match = re.search(r"(?:^|\n)activity: (?:id: \d+\n)?name: ([^\n]+)", body)
@@ -203,26 +163,50 @@ def activity_name(body):
 
 def entry_details(archive, record_id):
     row = archive.db.execute(
-        "SELECT * FROM records WHERE id=?", (record_id,)
+        f"""SELECT id,source,scope,key,parent,title,channel,kind,version,coverage,state,due,url,
+                  CASE WHEN (source='lms' AND kind='assignment')
+                         OR (source='yandex' AND kind NOT IN ('attachment','linked attachment'))
+                       THEN body
+                       WHEN source='mail' AND (kind='email' OR
+                            (kind='attachment' AND lower(title) LIKE '%.ics'))
+                       THEN substr(body,1,?) ELSE substr(body,1,?) END AS body
+             FROM records r WHERE r.id=? AND {VISIBLE_RECORD}""",
+        (MAX_BODY + 1, PREVIEW_CHARS + 1, record_id),
     ).fetchone()
     if not row:
         raise Problem("Archive record not found")
     source, scope, key = (row[k] for k in ("source", "scope", "key"))
     descriptions, facts, comments = [], {}, []
     parents = [(scope, key)]
-    material = None
+    material = file = mail = submission = task_files = None
+    notes = []
+    truncated = False
+    if row["kind"] in ("attachment", "linked attachment", "archived attachment"):
+        file = file_info(row, row["parent"])
+        set_original(
+            file, row["id"], original_path(archive, source, scope, key, row["version"])
+        )
     if source == "lms" and row["kind"] == "assignment":
         material = assignment_material(archive, row)
-        body = re.split(r"\n(?:listing|deadline): id: ", row["body"], maxsplit=1)[0]
-        if material:
-            parents.append((material["scope"], material["key"]))
-            descriptions.extend(prose(material["body"], PROSE))
-        # A submitted answer is separate from the task instructions.
-        instructions = body.partition("\nsolution:")[0]
-        descriptions.extend(prose(instructions, PROSE))
+        instructions, _ = task_parts(row["body"])
+        descriptions.append(assignment_instructions(instructions, material))
+        task_files, evidence = assignment_assets(archive, row, material)
+        submission = {
+            "recorded": evidence["submission_status"] == "recorded",
+            "submitted_at": evidence["submitted_at"],
+            "missing_uploads": sum(
+                f["record_id"] is None for f in evidence["uploaded_files"]
+            ),
+            "material_due": next(
+                (
+                    d["due"]
+                    for d in evidence["deadlines"]
+                    if d["kind"] == "material" and evidence["deadline_conflict"]
+                ),
+                None,
+            ),
+        }
         data = fields(instructions)
-        if not data and instructions.strip():
-            descriptions.append(instructions.strip())
         material_fields = fields(material["body"]) if material else {}
         if name := activity_name(instructions) or (
             material and activity_name(material["body"])
@@ -236,7 +220,9 @@ def entry_details(archive, record_id):
         )
         if score:
             facts["score"] = score[1]
-        theme = re.search(r"^theme: id: \d+\nname: ([^\n]+)", body, re.MULTILINE)
+        theme = re.search(
+            r"^theme: id: \d+\nname: ([^\n]+)", instructions, re.MULTILINE
+        )
         if theme:
             facts["theme"] = theme[1]
         for c in archive.db.execute(
@@ -244,7 +230,6 @@ def entry_details(archive, record_id):
                 WHERE source='lms' AND scope=? AND parent=? AND kind='comment' ORDER BY published,id""",
             (scope, key),
         ):
-            parents.append((scope, c["key"]))
             comments.append(
                 {
                     "id": c["id"],
@@ -253,7 +238,25 @@ def entry_details(archive, record_id):
                     "text": "\n\n".join(prose(c["body"], {"content", "text"}))[:800],
                 }
             )
-    elif source == "yandex":
+    elif (
+        source == "lms"
+        and file is None
+        and row["kind"] in {"material", "lesson", "theme", "course", "comment"}
+    ):
+        body = row["body"][:PREVIEW_CHARS]
+        truncated = len(row["body"]) > PREVIEW_CHARS
+        descriptions = [
+            text
+            for text in prose(body, PROSE)
+            if not text.startswith(("id: ", "name: ", "filename: ", "type: ", "url: "))
+        ]
+        if not descriptions and not fields(body) and body.strip():
+            descriptions = [body.strip()]
+        if row["kind"] == "lesson":
+            parents, notes = lesson_blocks(archive, scope, key)
+        elif row["kind"] == "material" and (maximum := fields(body).get("maxScore")):
+            facts["maxScore"] = maximum
+    elif source == "yandex" and file is None:
         data = fields(row["body"])
         if any(k in data for k in ("DTSTART", "SUMMARY", "DESCRIPTION", "UID")):
             descriptions = [
@@ -279,17 +282,57 @@ def entry_details(archive, record_id):
                 (source, scope, instance),
             ).fetchone()
             parents.append((scope, instance if exception else master))
+    elif source == "mail" and (
+        row["kind"] == "email"
+        or (row["kind"] == "attachment" and row["title"].lower().endswith(".ics"))
+    ):
+        mail, text, truncated = mail_preview(
+            row["body"],
+            partial=row["coverage"] == "partial",
+            attachment=file is not None,
+        )
+        if file and not mail["notice"]:
+            mail = None
+            text = row["body"][:PREVIEW_CHARS]
+            truncated = len(row["body"]) > PREVIEW_CHARS
+        descriptions = [text]
+    elif source == "time" and row["kind"] in ("message", "reply"):
+        text, truncated = message_preview(row["body"], PREVIEW_CHARS)
+        descriptions = [text]
     else:
-        descriptions = [row["body"]]
-    if row["state"]:
+        truncated = len(row["body"]) > PREVIEW_CHARS
+        descriptions = [row["body"][:PREVIEW_CHARS]]
+    if row["state"] and source != "time":
         facts["state"] = row["state"]
 
-    shared = {(scope, key), (material["scope"], material["key"])} if material else ()
+    discussion = thread_page(archive, record_id) if source == "time" else None
+    nearby = nearby_anchor(archive.db, discussion["anchor_id"]) if discussion else None
+    if discussion and not (discussion["total"] or discussion["incomplete"] or file):
+        discussion = None
     return {
+        "submission": submission,
+        "lms_path": record_path(archive, row) if source == "lms" else None,
+        "notes": notes,
+        "mail": mail,
+        "discussion": discussion,
+        "nearby_anchor": nearby,
+        "assignment_header": {k: row[k] for k in ("title", "due", "channel")}
+        if source == "lms" and row["kind"] == "assignment"
+        else None,
+        "assignment_preview": source == "lms"
+        and row["kind"] == "assignment"
+        and row["coverage"] == "partial",
         "description": "\n\n".join(dict.fromkeys(descriptions)),
+        "truncated": truncated,
+        "file": file,
         "facts": facts,
         "comments": comments,
-        "files": archived_files(archive, source, parents, shared),
+        "files": task_files
+        if task_files is not None
+        else archived_files(archive, source, parents),
+        "earlier_files": archived_files(archive, source, parents, earlier=True)
+        if source == "handlog" and row["kind"] == "handbook article"
+        else [],
         "lessons": lesson_resources(archive, row)
         if source == "lms" and row["kind"] == "assignment"
         else [],
@@ -297,13 +340,9 @@ def entry_details(archive, record_id):
     }
 
 
-def can_open(path):
-    return path.suffix.lower() in VIEWABLE and (
-        os.name == "nt" or not os.access(path, os.X_OK)
-    )
-
-
 def open_original(archive, record_id, *, folder=False):
+    from .study import file_path
+
     path, _ = file_path(archive, record_id)
     if folder:
         path = path.parent

@@ -4,14 +4,16 @@ import hashlib
 import re
 from collections import defaultdict
 from pathlib import PurePosixPath
+from time import time
 from urllib.parse import unquote, urlsplit
 
 from .archive import TIME_MEMBER_RECORD, Scan
 from .common import Problem, now, reason
-from .extract import extraction_bytes, native_text
-from .file_io import download_file
+from .extract import CACHED_EXTRACTION, extraction_bytes, native_text, reuse_on_sync
+from .file_io import download_batch, download_file, public_file_refusal
 from .library import original_path, save_original
-from .sync_modes import known, reuse_extraction
+from .progress import track
+from .sync_modes import known
 
 HOST = "static.centraluniversity.ru"
 PREFIX = "https://" + HOST + "/"
@@ -99,7 +101,39 @@ def download(url):
     return download_file(url, "University")
 
 
-def sync_links(archive, source, limit=None, *, content=None, new_only=False):
+def _unavailable(scan, pending, url, version, detail, *, code=None, deferred=False):
+    """Keep distinct citations when many source records link to one public file."""
+    for scope, key, parent, channel, published, name in pending:
+        if (
+            deferred
+            and scan.new_only
+            and scan.db.execute(
+                """SELECT 1 FROM records WHERE source=? AND scope=? AND key=?
+               AND version=? AND coverage='unavailable'""",
+                (scan.source, scope, key, version),
+            ).fetchone()
+        ):
+            continue
+        scan.put(
+            scope,
+            key,
+            LINK_KIND,
+            name,
+            f"University file unavailable (HTTP {code})." if code else detail,
+            url,
+            parent=parent,
+            channel=channel,
+            published=published,
+            version=version,
+            coverage="unavailable",
+            state=f"http:{code}" if code else now(),
+        )
+
+
+@download_batch()
+def sync_links(
+    archive, source, limit=None, *, content=None, new_only=False, force=False
+):
     """Refresh all direct-file relationships for one source under its links lock; limit counts URL attempts."""
     if source not in KINDS:
         raise ValueError("Unsupported source for linked university files")
@@ -133,16 +167,30 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
         "saved": 0,
         "existing": 0,
         "failed": 0,
+        "unavailable": 0,
         "pending": 0,
     }
+    # A source can have hundreds of thousands of messages and just a few
+    # linked files. Let SQLite use the kind index for these lookups and cleanup.
+    # Unary + on source retains the exact filter without selecting its wide index.
     failures = dict(
         archive.db.execute(
-            "SELECT url,max(state) FROM records WHERE source=? AND kind=? AND coverage='unavailable' GROUP BY url",
+            f"""SELECT r.url,max(r.state) FROM records r
+                WHERE +r.source=? AND r.kind=? AND r.coverage='unavailable'
+                AND {TIME_MEMBER_RECORD} GROUP BY r.url""",
             (source, LINK_KIND),
         )
     )
+    retries = {
+        row["version"]: row
+        for row in archive.db.execute(
+            "SELECT version,code,retry_after FROM linked_file_retries WHERE source=?",
+            (source,),
+        )
+    }
     attempts = 0
-    for url in sorted(refs, key=lambda u: (u in failures, failures.get(u, ""), u)):
+    ordered = sorted(refs, key=lambda u: (u in failures, failures.get(u, ""), u))
+    for url in track("links", ordered):
         group = refs[url]
         version = hashlib.sha256(url.encode()).hexdigest()
         pending = []
@@ -156,10 +204,10 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
                 path = saved
                 if content:
                     prior = archive.db.execute(
-                        "SELECT coverage,state FROM records WHERE source=? AND scope=? AND key=? AND version=?",
+                        f"SELECT {CACHED_EXTRACTION} FROM records WHERE source=? AND scope=? AND key=? AND version=?",
                         (source, scope, key, version),
                     ).fetchone()
-                    if not prior or not reuse_extraction(*prior, content):
+                    if not prior or not reuse_on_sync(prior, name, content):
                         pending.append((scope, key, parent, channel, published, name))
                         continue
                 updated = archive.db.execute(
@@ -181,6 +229,13 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
                     continue
             pending.append((scope, key, parent, channel, published, name))
         if not pending:
+            continue
+        retry = retries.get(version)
+        if path is None and not force and retry and retry["retry_after"] > time():
+            _unavailable(
+                scan, pending, url, version, "", code=retry["code"], deferred=True
+            )
+            counts["unavailable"] += len(pending)
             continue
         if limit is not None and attempts >= limit:
             for scope, key, parent, channel, published, name in pending:
@@ -208,23 +263,19 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
         try:
             data = extraction_bytes(path) if path else download(url)
         except (OSError, Problem, ValueError) as exc:
-            detail = reason(exc)
-            for scope, key, parent, channel, published, name in pending:
-                scan.put(
-                    scope,
-                    key,
-                    LINK_KIND,
-                    name,
-                    detail,
-                    url,
-                    parent=parent,
-                    channel=channel,
-                    published=published,
-                    version=version,
-                    coverage="unavailable",
-                    state=now(),
+            code = public_file_refusal(url, exc)
+            if code:
+                archive.db.execute(
+                    "INSERT OR REPLACE INTO linked_file_retries VALUES(?,?,?,?)",
+                    (source, version, code, int(time()) + 86400),
                 )
-            counts["failed"] += len(pending)
+            elif retry:
+                archive.db.execute(
+                    "DELETE FROM linked_file_retries WHERE source=? AND version=?",
+                    (source, version),
+                )
+            _unavailable(scan, pending, url, version, reason(exc), code=code)
+            counts["unavailable" if code else "failed"] += len(pending)
             continue
         extracted = None
         for scope, key, parent, channel, published, name in pending:
@@ -255,7 +306,26 @@ def sync_links(archive, source, limit=None, *, content=None, new_only=False):
             counts["saved"] += 1
     if not new_only:
         archive.db.execute(
-            f"DELETE FROM records AS r WHERE source=? AND kind=? AND seen!=? AND {TIME_MEMBER_RECORD}",
+            f"DELETE FROM records AS r WHERE +r.source=? AND kind=? AND seen!=? AND {TIME_MEMBER_RECORD}",
             (source, LINK_KIND, scan.tag),
+        )
+    if retries or counts["unavailable"]:
+        archive.db.execute(
+            f"""DELETE FROM linked_file_retries WHERE source=? AND version NOT IN (
+                SELECT r.version FROM records r WHERE +r.source=? AND r.kind=?
+                AND r.coverage='unavailable' AND {TIME_MEMBER_RECORD})""",
+            (source, source, LINK_KIND),
+        )
+    if not counts["failed"] and not counts["pending"]:
+        # An append-only pass may have repaired the last missing link. Keep
+        # unrelated scope errors and gaps the current pass could not verify.
+        archive.db.execute(
+            f"""DELETE FROM issues WHERE source=? AND scope='linked files'
+                AND NOT EXISTS (SELECT 1 FROM records r WHERE +r.source=? AND r.kind=?
+                  AND r.coverage IN ('unavailable','pending') AND {TIME_MEMBER_RECORD}
+                  AND r.coverage NOT IN ('text','directory')
+                  AND NOT EXISTS (SELECT 1 FROM linked_file_retries f
+                                  WHERE f.source=r.source AND f.version=r.version))""",
+            (source, source, LINK_KIND),
         )
     return counts

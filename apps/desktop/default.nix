@@ -4,11 +4,18 @@ let
   desktopLibs = with pkgs; [ vulkan-loader wayland libxkbcommon libX11 libXcursor libXi libXrandr libxcb ];
 in pkgs.rustPlatform.buildRustPackage {
   pname = "cu-brief-desktop";
-  version = "0.1.3";
-  src = lib.cleanSourceWith {
-    src = ./.;
-    filter = path: type: baseNameOf path != "target" && lib.cleanSourceFilter path type;
+  version = "0.2.0";
+  # Rust embeds the same assessment, file type and chat definitions as the reader.
+  src = lib.fileset.toSource {
+    root = ../..;
+    fileset = lib.fileset.unions [
+      ./Cargo.toml ./Cargo.lock ./src ./tests ./assets ./ru.cu_brief.Desktop.desktop
+      ../../cu_brief/assessment_terms.json
+      ../../cu_brief/file_formats.json
+      ../../cu_brief/time_chats.sql
+    ];
   };
+  sourceRoot = "source/apps/desktop";
   cargoLock.lockFile = ./Cargo.lock;
   nativeBuildInputs = [ pkgs.makeWrapper ];
   postInstall = ''

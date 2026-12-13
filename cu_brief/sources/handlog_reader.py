@@ -1,15 +1,17 @@
 """Read the public directory and editor documents served by the Handlog reader."""
 
 import json
+from contextlib import nullcontext
 from urllib.parse import urljoin
 
 from requests import Timeout
 
 from ..common import Problem, checked, safe_url, session
+from ..progress import checkpoint
 from .handlog_model import ARTICLE, READER, SEED, Entry
 
 
-def search_page(page):
+def search_page(page, client=None):
     query = {
         "articles": {
             "__filter": {"__text": {"query": ""}},
@@ -17,10 +19,12 @@ def search_page(page):
         }
     }
     # This POST is a read-only search. Retry a transient read timeout once.
-    with session() as client:
+    with session() if client is None else nullcontext(client) as http:
         for attempt in range(2):
+            checkpoint()
+            http.cookies.clear()
             try:
-                with client.post(
+                with http.post(
                     READER + "/api/v1/wiki/ql",
                     json={"query": query},
                     allow_redirects=False,
@@ -40,12 +44,18 @@ def path_for(space, article):
 
 
 def directory():
+    with session() as client:
+        return _directory(client)
+
+
+def _directory(client):
     # Only a complete, stable snapshot can authorize reconciling removed entries.
     entries = {}
     page = 1
     expected = None
     while True:
-        batch = search_page(page)["articles"]
+        checkpoint()
+        batch = search_page(page, client)["articles"]
         meta = batch["paginate"]
         total = meta["total"]
         pages = meta["last_page"]
@@ -77,10 +87,11 @@ def directory():
     return list(entries.values())
 
 
-def article_data(ident):
+def article_data(ident, client=None):
+    checkpoint()
     with (
-        session() as client,
-        client.get(
+        session() if client is None else nullcontext(client) as http,
+        http.get(
             READER + "/api/v1/wiki/articles/" + ident,
             allow_redirects=False,
             timeout=(10, 25),
@@ -126,15 +137,23 @@ def node_text(node):
     return "\n" + text + "\n" if text else ""
 
 
-def read(path):
+def read(path, client=None):
     if not ARTICLE.fullmatch(path):
         raise Problem("Invalid Handlog article path")
     ident = path.rsplit("/", 1)[1]
-    item = article_data(ident)
+    item = article_data(ident, client)
     if path_for(item["spaceId"], item["id"]) != path:
         raise Problem("Handlog returned a different article")
     document = json.loads(item["editorContentObject"]["content"])
-    if document.get("type") != "doc" or not isinstance(document.get("content"), list):
+    # The reader omits "content" entirely for a title-only page. Accept
+    # precisely this empty shape, never silently consume a new editor format.
+    if document == {"type": "doc"}:
+        return item["title"]["text"], "", "empty"
+    if (
+        not isinstance(document, dict)
+        or document.get("type") != "doc"
+        or not isinstance(document.get("content"), list)
+    ):
         raise Problem("Unrecognized Handlog article format")
     text = "\n".join(
         line.strip() for line in node_text(document).splitlines() if line.strip()

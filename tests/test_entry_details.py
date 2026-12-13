@@ -22,6 +22,55 @@ class EntryDetailsTest(unittest.TestCase):
             "SELECT id FROM records WHERE scope=? AND key=?", (scope, key)
         ).fetchone()[0]
 
+    def test_attachment_entry_offers_own_original_and_bounded_text(self):
+        text = "Учебник\n" * 8000
+        record_id = self.record(
+            "course/8",
+            "lesson/1/file/a",
+            "attachment",
+            "Lecture.pdf",
+            text,
+            version="v1",
+            parent="lesson/1",
+        )
+        save_original(
+            self.archive,
+            "lms",
+            "course/8",
+            "lesson/1/file/a",
+            "v1",
+            "Lecture.pdf",
+            b"%PDF",
+        )
+        detail = entry_details(self.archive, record_id)
+        self.assertEqual(detail["file"]["original_id"], record_id)
+        self.assertTrue(detail["file"]["viewable"])
+        self.assertTrue(detail["truncated"])
+        self.assertLessEqual(len(detail["description"]), 3500)
+        self.assertTrue(text.startswith(detail["description"]))
+        self.assertEqual(detail["files"], [])
+        self.assertEqual(self.archive.read(record_id)["total_chars"], len(text))
+
+    def test_browsing_a_message_preserves_its_files_and_hides_unknown_originals(self):
+        self.scan = self.archive.start("time")
+        message = self.record("joined", "msg", "message", "Channel", "Read the slides")
+        file = self.record(
+            "joined",
+            "msg/file/abc",
+            "linked attachment",
+            "Seminar.pdf",
+            "Slides",
+            parent="msg",
+            version="v1",
+        )
+        parent = entry_details(self.archive, message)
+        self.assertIsNone(parent["file"])
+        self.assertFalse(parent["truncated"])
+        self.assertEqual(parent["files"][0]["id"], file)
+        attachment = entry_details(self.archive, file)
+        self.assertFalse(attachment["file"]["saved"])
+        self.assertIsNone(attachment["file"]["original_id"])
+
     def test_assignment_combines_exact_material_task_and_comment_files(self):
         body = "task: id: 33\nstate: backlog\nexercise: id: 7\nmaxScore: 10\ncourse: id: 8\nlongread: id: 9"
         task = self.record("task/33", "task", "assignment", "HW", body, state="backlog")
@@ -278,3 +327,213 @@ class EntryDetailsTest(unittest.TestCase):
         facts = entry_details(self.archive, task)["facts"]
         self.assertNotIn("type", facts)
         self.assertNotIn("activity", facts)
+
+    def test_open_lesson_shows_its_own_notes_and_files_without_form_fields(self):
+        scope = "course/8"
+        course = self.record(
+            scope, scope, "course", "Статистика", "id: 8\nisArchived: False"
+        )
+        topic = self.record(scope, "theme/2", "theme", "Week 2", "order: 2")
+        lesson = self.record(
+            scope,
+            "lesson/3",
+            "lesson",
+            "Lesson 3",
+            "id: 3\npublishedAt: 2026\nexercises: id: 8\nmaxScore: 10",
+            parent="theme/2",
+        )
+        self.record(
+            scope, "lesson/31", "lesson", "Lesson 31", "id: 31", parent="theme/2"
+        )
+        note = self.record(
+            scope,
+            "lesson/3/8",
+            "material",
+            "Concepts",
+            "id: 8\ndiscriminator: markdown\nviewContent: value: Read this.\nNote: Two parts.\nstate: published",
+            parent="lesson/3",
+        )
+        self.record(
+            scope,
+            "lesson/3/9",
+            "material",
+            "Handout",
+            "discriminator: file",
+            parent="lesson/3",
+        )
+        file = self.record(
+            scope,
+            "lesson/3/9/file/one",
+            "attachment",
+            "Notes.pdf",
+            "Proof",
+            parent="lesson/3/9",
+        )
+        self.record(
+            scope,
+            "lesson/3/10",
+            "material",
+            "Exercise",
+            "discriminator: exercise",
+            parent="lesson/3",
+        )
+        self.record(
+            scope,
+            "lesson/3/10/file/v",
+            "attachment",
+            "Other task.pdf",
+            "",
+            parent="lesson/3/10",
+        )
+        self.record(
+            scope,
+            "lesson/31/1",
+            "material",
+            "More notes",
+            "discriminator: markdown\ntext: Unrelated.",
+            parent="lesson/31",
+        )
+        self.record(
+            scope,
+            "lesson/31/1/file/u",
+            "attachment",
+            "Other lesson.pdf",
+            "",
+            parent="lesson/31/1",
+        )
+        page = entry_details(self.archive, lesson)
+        self.assertEqual(page["description"], "")
+        self.assertEqual(
+            page["notes"], [{"id": note, "preview": "Read this.\nNote: Two parts."}]
+        )
+        self.assertEqual([f["id"] for f in page["files"]], [file])
+        self.assertEqual(
+            entry_details(self.archive, note)["description"],
+            "Read this.\nNote: Two parts.",
+        )
+        self.assertEqual(
+            entry_details(self.archive, course)["lms_path"], {"course_id": 8}
+        )
+        self.assertEqual(
+            entry_details(self.archive, topic)["lms_path"],
+            {"course_id": 8, "topic_id": 2},
+        )
+        for rid in (lesson, note, file):
+            with self.subTest(id=rid):
+                self.assertEqual(
+                    entry_details(self.archive, rid)["lms_path"],
+                    {"course_id": 8, "topic_id": 2, "lesson_id": 3},
+                )
+
+    def test_comments_files_and_tasks_use_the_submission_owner_and_a_valid_outline(
+        self,
+    ):
+        task = self.record(
+            "task/9", "task", "assignment", "Lab", "course: id: 8\nlongread: id: 33"
+        )
+        comment = self.record(
+            "task/9",
+            "comment/1",
+            "comment",
+            "Discussion",
+            "sender: id: hidden\nemail: sender@example.org\ncontent: Recheck part two.\nstate: sent",
+            parent="task",
+        )
+        file = self.record(
+            "task/9",
+            "comment/1/file/s",
+            "attachment",
+            "Review.pdf",
+            "",
+            parent="comment/1",
+        )
+        self.record("course/9", "lesson/33", "lesson", "Lab", "", parent="theme/1")
+        self.assertEqual(
+            entry_details(self.archive, comment)["description"], "Recheck part two."
+        )
+        for rid in (task, comment, file):
+            self.assertEqual(
+                entry_details(self.archive, rid)["lms_path"], {"course_id": 8}
+            )
+        orphan = self.record(
+            "task/91", "comment/1", "comment", "Other", "content: orphan", parent="task"
+        )
+        self.assertIsNone(entry_details(self.archive, orphan)["lms_path"])
+        self.record("course/8", "course/8", "course", "Course", "")
+        self.record("course/8", "theme/11", "theme", "Chapter", "")
+        self.record("course/8", "lesson/33", "lesson", "Lab", "", parent="theme/11")
+        self.assertEqual(
+            entry_details(self.archive, file)["lms_path"],
+            {"course_id": 8, "topic_id": 11, "lesson_id": 33},
+        )
+
+    def test_material_uses_bounded_preview_with_a_raw_text_fallback(self):
+        rid = self.record(
+            "course/7",
+            "lesson/4/1",
+            "material",
+            "Longread",
+            "discriminator: markdown\nviewContent: value: "
+            + "я" * 3800
+            + "\nstate: active",
+            parent="lesson/4",
+        )
+        detail = entry_details(self.archive, rid)
+        self.assertTrue(detail["truncated"])
+        self.assertTrue(detail["description"].startswith("я"))
+        self.assertLessEqual(len(detail["description"]), 3500)
+        plain = self.record(
+            "course/7", "lesson/4/3", "material", "Plain", "Plain content.\nMore."
+        )
+        self.assertEqual(
+            entry_details(self.archive, plain)["description"], "Plain content.\nMore."
+        )
+        empty = self.record(
+            "course/7",
+            "lesson/4/4",
+            "material",
+            "Metadata",
+            "id: 4\ncontent: name: Intro\nstate: published",
+        )
+        self.assertEqual(entry_details(self.archive, empty)["description"], "")
+
+    def test_lesson_file_queries_are_bounded_by_section_not_attachment_count(self):
+        scope = "course/1"
+        rid = self.record(
+            scope, "lesson/4", "lesson", "Lesson", "id: 4", parent="theme/9"
+        )
+        for i in range(60):
+            key = f"lesson/4/{i}"
+            self.record(
+                scope,
+                key,
+                "material",
+                "Handout",
+                "discriminator: file",
+                parent="lesson/4",
+            )
+            self.record(
+                scope, key + "/file/one", "attachment", f"Notes-{i}.pdf", "", parent=key
+            )
+        save_original(
+            self.archive,
+            "lms",
+            scope,
+            "lesson/4/0/file/one",
+            "",
+            "Notes-0.pdf",
+            b"fixture",
+        )
+        queries = []
+        self.archive.db.set_trace_callback(
+            lambda q: queries.append(q) if "SELECT" in q.upper() else None
+        )
+        page = entry_details(self.archive, rid)
+        self.archive.db.set_trace_callback(None)
+        self.assertEqual(len(page["files"]), 60)
+        self.assertTrue(page["files"][0]["saved"])
+        self.assertLessEqual(len(queries), 8)
+        self.archive.db.execute("DROP TABLE file_originals")
+        old = entry_details(self.archive, rid)
+        self.assertEqual(len(old["files"]), 60)
+        self.assertFalse(any(f["saved"] for f in old["files"]))

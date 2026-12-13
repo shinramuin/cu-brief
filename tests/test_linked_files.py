@@ -10,6 +10,33 @@ DOC = PREFIX + "docs/plan(1).pdf"
 
 
 class LinkedFilesTest(unittest.TestCase):
+    def test_link_checks_do_not_walk_the_whole_conversation_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a = Archive(folder)
+            try:
+                a.db.execute("INSERT INTO channels VALUES ('chat',1)")
+                scan = a.start("time")
+                with a.db:
+                    a.db.execute("BEGIN")
+                    for i in range(2500):
+                        scan.put("chat", str(i), "message", "Ordinary post", "Hello")
+                    scan.put("chat", "doc", "reply", "Notes", DOC)
+                self.assertEqual(sync_links(a, "time", limit=0)["pending"], 1)
+                for new_only in (True, False):
+                    with self.subTest(new_only=new_only):
+                        chunks = []
+                        a.db.set_progress_handler(
+                            lambda steps=chunks: steps.append(1) or 0, 500
+                        )
+                        try:
+                            result = sync_links(a, "time", limit=0, new_only=new_only)
+                        finally:
+                            a.db.set_progress_handler(None, 0)
+                        self.assertEqual(result["pending"], 1)
+                        self.assertLess(len(chunks), 6)
+            finally:
+                a.db.close()
+
     def test_discovery_uses_the_body_index_and_preserves_url_validation(self):
         with tempfile.TemporaryDirectory() as folder, Archive(folder) as a:
             self.addCleanup(a.db.close)

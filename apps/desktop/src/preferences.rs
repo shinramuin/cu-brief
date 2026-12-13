@@ -14,6 +14,16 @@ pub enum Language {
     En,
 }
 
+/// Russian cardinal numbers use the last digit, except for 11–14.
+pub fn ru_form<T>(n: u64, [one, few, many]: [T; 3]) -> T {
+    match (n % 100, n % 10) {
+        (11..=14, _) => many,
+        (_, 1) => one,
+        (_, 2..=4) => few,
+        _ => many,
+    }
+}
+
 impl Language {
     pub fn t<'a>(self, ru: &'a str, en: &'a str) -> &'a str {
         match self {
@@ -26,6 +36,40 @@ impl Language {
             Self::Ru => schedule::short_date(d),
             Self::En => d.format("%-d %B").to_string(),
         }
+    }
+
+    pub fn compact_date(self, d: NaiveDate) -> String {
+        if self == Language::En {
+            return d.format("%-d %b").to_string();
+        }
+        let months = [
+            "янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
+        ];
+        format!("{} {}", d.day(), months[d.month0() as usize])
+    }
+    pub fn month(self, month: NaiveDate) -> String {
+        if self == Language::En {
+            return month.format("%B %Y").to_string();
+        }
+        let names = [
+            "Январь",
+            "Февраль",
+            "Март",
+            "Апрель",
+            "Май",
+            "Июнь",
+            "Июль",
+            "Август",
+            "Сентябрь",
+            "Октябрь",
+            "Ноябрь",
+            "Декабрь",
+        ];
+        format!("{} {}", names[month.month0() as usize], month.year())
+    }
+
+    pub fn agenda_date(self, d: NaiveDate, count: usize) -> String {
+        format!("{} {} · {count}", self.weekday(d), d.year())
     }
     pub fn weekday(self, d: NaiveDate) -> String {
         match self {
@@ -78,6 +122,7 @@ pub enum Start {
     #[serde(alias = "chat")]
     Day,
     Assessments,
+    Archive,
     Sources,
 }
 options!(Horizon: All,Today,Three,Seven,Fourteen);
@@ -285,6 +330,8 @@ impl Default for Dashboard {
 pub struct Dates {
     pub zone: Zone,
     pub twelve: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sunday_first: bool,
 }
 impl Dates {
     pub fn time(self, m: Moment) -> String {

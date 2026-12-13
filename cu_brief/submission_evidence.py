@@ -5,6 +5,8 @@ import re
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from .archive import VISIBLE_RECORD
+from .attachments import archived_files
 from .common import LMS_HOSTS, stamp
 
 
@@ -23,10 +25,6 @@ def _value(body, name):
 def _entity(body, name):
     match = re.search(r"^" + name + r": id: (\d+)$", body, re.MULTILINE)
     return match[1] if match else None
-
-
-def _file(row):
-    return {"record_id": row["id"], "title": row["title"]}
 
 
 def _linked_messages(archive, task_id, course_id, lesson_id):
@@ -60,8 +58,8 @@ def _linked_messages(archive, task_id, course_id, lesson_id):
             terms.append(f'(longreads AND "{lesson_id}")')
     linked = []
     for row in archive.db.execute(
-        """SELECT r.id,r.source,r.title,r.body FROM idx JOIN records r ON r.id=idx.rowid
-           WHERE idx MATCH ? AND r.source IN ('time','mail','telegram')
+        f"""SELECT r.id,r.source,r.title,r.body FROM idx JOIN records r ON r.id=idx.rowid
+           WHERE idx MATCH ? AND {VISIBLE_RECORD} AND r.source IN ('time','mail','telegram')
            AND r.kind IN ('message','reply','email') ORDER BY r.published DESC,r.id""",
         (" OR ".join(terms),),
     ):
@@ -97,21 +95,23 @@ def assignment_material(archive, row):
     return None
 
 
-def submission_evidence(archive, assignment_row):
-    """Distinguish returned solutions, exercise resources and comment attachments."""
-    row = assignment_row
-    body = row["body"]
-    task_id = row["scope"].removeprefix("task/")
-    course_id, lesson_id = (_entity(body, key) for key in ("course", "longread"))
-    material = assignment_material(archive, row)
-    references = {}
-    if material:
-        scope, key = material["scope"], material["key"]
-        for attachment in archive.db.execute(
-            "SELECT id,key,title FROM records WHERE source='lms' AND scope=? AND parent=? AND kind='attachment' ORDER BY id",
-            (scope, key),
-        ):
-            references[attachment["key"].rsplit("/", 1)[-1]] = _file(attachment)
+def task_parts(body):
+    """The listing and deadline snapshots can repeat exercise fields."""
+    detail = re.split(r"\n(?:listing|deadline): id: ", body, maxsplit=1)[0]
+    exercise, _, solution = detail.partition("\nsolution:")
+    return exercise, solution.lstrip()
+
+
+def _paths(text):
+    return {
+        hashlib.sha256(path.encode()).hexdigest()[:32]: path.rsplit("/", 1)[-1]
+        for path in re.findall(
+            r"^(?:attachments: )?filename: (.+)$", text, re.MULTILINE
+        )
+    }
+
+
+def _deadlines(row, material):
     deadlines = []
     if row["due"]:
         deadlines.append(
@@ -123,51 +123,111 @@ def submission_evidence(archive, assignment_row):
             deadlines.append(
                 {"kind": "material", "due": due, "record_id": material["id"]}
             )
+    return deadlines
 
-    attachments = {}
-    comments = []
-    for attachment in archive.db.execute(
-        "SELECT id,key,title,parent FROM records WHERE source='lms' AND scope=? AND kind='attachment' ORDER BY id",
-        (row["scope"],),
-    ):
-        if attachment["parent"] == "task":
-            attachments[attachment["key"]] = attachment
-        elif attachment["parent"].startswith("comment/"):
-            comments.append(_file(attachment))
 
-    task_detail = re.split(r"\n(?:listing|deadline): id: ", body, maxsplit=1)[0]
-    exercise, _, solution = task_detail.partition("\nsolution: ")
-    submitted_at = (
-        stamp(_value(task_detail.partition("\nexercise:")[0], "submitAt")) or None
+def assignment_assets(archive, row, material):
+    """Resolve the same file identities for native details and study tools.
+
+    A digest identifies an LMS path, not a display filename. Match submitted
+    work only to task attachments explicitly mentioned in the solution.
+    """
+    task = (row["scope"], row["key"])
+    parents = [task]
+    if material:
+        # A later task alias of the same handout must not invalidate existing
+        # checklist keys. Prefer the exercise when both texts are equally good.
+        parents.insert(0, (material["scope"], material["key"]))
+    shared = set(parents)
+    parents.extend(
+        (row["scope"], r[0])
+        for r in archive.db.execute(
+            """SELECT DISTINCT parent FROM records INDEXED BY by_scope
+               WHERE source='lms' AND scope=? AND parent GLOB 'comment/*'
+               AND kind IN ('attachment','linked attachment') ORDER BY parent""",
+            (row["scope"],),
+        )
     )
-    uploaded = []
-    for text, is_solution in ((exercise, False), (solution, True)):
-        for path in dict.fromkeys(re.findall(r"^filename: (.+)$", text, re.MULTILINE)):
-            digest = hashlib.sha256(path.encode()).hexdigest()[:32]
-            record = attachments.get("task/file/" + digest)
-            if is_solution:
-                uploaded.append(
-                    _file(record)
-                    if record
-                    else {"title": path.rsplit("/", 1)[-1], "record_id": None}
-                )
-            elif record:
-                references.setdefault(digest, _file(record))
-    # A blank solution shell or an evaluated grade alone does not establish a submission.
-    evidence = bool(
+    exercise, solution = task_parts(row["body"])
+    references, uploads = _paths(exercise), _paths(solution)
+    missing = dict(uploads)
+
+    def role_of(file):
+        if file["parent"].startswith("comment/"):
+            return "comment"
+        if (file["scope"], file["parent"]) != task:
+            return "reference"
+        prefix = row["key"] + "/file/"
+        if file["key"].startswith(prefix):
+            digest = file["key"][len(prefix) :]
+            if digest in uploads:
+                missing.pop(digest, None)
+                return "submission"
+            if digest in references:
+                return "reference"
+        return "other"
+
+    files = archived_files(archive, "lms", parents, shared, role_of=role_of)
+
+    def by_role(role):
+        return [
+            {
+                "record_id": f["id"],
+                "title": f["title"],
+                "coverage": f["coverage"],
+                "saved": f["saved"],
+            }
+            for f in files
+            if f["role"] == role
+        ]
+
+    submitted_at = _value(exercise.partition("\nexercise:")[0], "submitAt")
+    if not (
         submitted_at
-        or uploaded
-        or re.search(r"^(?:evaluatedAttemptId|solutionUrl): \S", solution, re.MULTILINE)
+        and len(submitted_at) > 10
+        and isinstance(_instant(submitted_at), datetime)
+    ):
+        submitted_at = None
+    # A blank solution shell or an evaluated grade alone does not establish a submission.
+    recorded = bool(
+        submitted_at
+        or uploads
+        or re.search(
+            r"^evaluatedAttemptId: [1-9]\d*$|^solutionUrl: https?://\S+",
+            solution,
+            re.MULTILINE,
+        )
     )
-    return {
+    deadlines = _deadlines(row, material)
+    return files, {
         "submitted_at": submitted_at,
-        "submission_status": "recorded" if evidence else "unconfirmed",
-        "uploaded_files": uploaded,
-        "reference_files": list(references.values()),
-        "comment_files": comments,
-        "linked_messages": _linked_messages(archive, task_id, course_id, lesson_id)
-        if task_id.isdigit()
-        else [],
+        "submission_status": "recorded" if recorded else "unconfirmed",
+        "uploaded_files": by_role("submission")
+        + [
+            {
+                "title": name,
+                "record_id": None,
+                "coverage": "unavailable",
+                "saved": False,
+            }
+            for name in missing.values()
+        ],
+        "reference_files": by_role("reference"),
+        "comment_files": by_role("comment"),
+        "other_files": by_role("other"),
         "deadlines": deadlines,
         "deadline_conflict": len({_instant(item["due"]) for item in deadlines}) > 1,
     }
+
+
+def submission_evidence(archive, assignment_row):
+    row = assignment_row
+    _, official = assignment_assets(archive, row, assignment_material(archive, row))
+    course_id, lesson_id, _ = assignment_location(row)
+    task_id = row["scope"].removeprefix("task/")
+    official["linked_messages"] = (
+        _linked_messages(archive, task_id, course_id, lesson_id)
+        if task_id.isdigit()
+        else []
+    )
+    return official
